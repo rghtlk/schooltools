@@ -17,6 +17,15 @@ import { planTombstones } from './plan.js';
 export const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 export const byName = (a, b) => collator.compare(a.lastName, b.lastName) || collator.compare(a.firstName, b.firstName);
 
+// A search over names: every word typed has to appear in the first or last
+// name, case and accents aside ("mül er" finds Erika Müller). Empty: null.
+const fold = (s) => (s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/ß/g, 'ss');
+export function nameFilter(query) {
+  const words = fold(query).split(/\s+/).filter(Boolean);
+  if (!words.length) return null;
+  return (s) => { const name = fold(`${s.firstName} ${s.lastName}`); return words.every((w) => name.includes(w)); };
+}
+
 export const classes = () => db.all('classes').sort((a, b) => collator.compare(a.name, b.name));
 // The class as it is now: a student who dropped out is left out everywhere —
 // marking, seating plan, lists, summaries, grades, exports. Their records stay,

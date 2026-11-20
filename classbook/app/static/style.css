@@ -118,6 +118,7 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
 .switch { display: inline-flex; align-items: center; gap: .4rem; font-size: .88rem; cursor: pointer; user-select: none; }
 .switch input { width: 20px; height: 20px; min-height: 0; accent-color: var(--accent); margin: 0; }
 .toolbar { display: flex; gap: .8rem 1rem; flex-wrap: wrap; align-items: center; margin-bottom: .4rem; }
+.search-input { width: min(18rem, 100%); }
 .size { display: inline-flex; align-items: center; gap: .4rem; font-size: .85rem; color: var(--ink2); }
 .size input[type="number"] { width: 64px; }
 

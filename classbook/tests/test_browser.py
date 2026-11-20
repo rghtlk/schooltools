@@ -299,6 +299,44 @@ def test_participation_counts_in_summary(server, browser):
     ctx.close()
 
 
+def test_summary_name_search(server, browser):
+    url, _ = server
+    ctx, page, errors = open_app(browser, url)
+    cid = page.evaluate("""async () => {
+      const db = await import('/js/db.js');
+      const classId = await db.put('classes', { name: 'Find', rows: 1, cols: 3 });
+      const [a, b, c] = await db.write([
+        { tbl: 'students', data: { classId, firstName: 'Erika', lastName: 'Müller', photo: null, seat: null } },
+        { tbl: 'students', data: { classId, firstName: 'Max', lastName: 'Muster', photo: null, seat: null } },
+        { tbl: 'students', data: { classId, firstName: 'Anna', lastName: 'Probe', photo: null, seat: null } }]);
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      await db.write([a, b, c].map((s, i) => ({ tbl: 'entries', data: { courseId, studentId: s, date: '2026-09-07', kind: 'plus', at: Date.now() + i } })));
+      return courseId; }""")
+    names = lambda: [t.split()[-2] if t.startswith("▸") else t.split()[0] for t in page.locator("main table tbody tr td:first-child").all_inner_texts()]
+    page.goto(f"{url}/#/course/{cid}/summary")
+    page.wait_for_selector(".search-input")
+    page.fill(".search-input", "MU")                     # case aside: Müller (accent aside) and Muster
+    page.wait_for_selector("text=2 of 3 students")
+    assert set(names()) == {"Müller", "Muster"}
+    page.fill(".search-input", "mul eri")                # every word, in first or last name
+    page.wait_for_selector("text=1 of 3 students")
+    assert names() == ["Müller"]
+    page.click("text=By date")                           # the search stays over the tabs
+    page.wait_for_selector("table.matrix")
+    assert page.input_value(".search-input") == "mul eri"
+    assert page.locator("table.matrix tbody tr").count() == 1
+    page.click("nav.tabs a[href='#']:has-text('Grades')")   # the summary's tab, not the course's
+    page.wait_for_selector(".grades-table")
+    assert page.locator(".grades-table tbody tr").count() == 1
+    page.fill(".search-input", "nobody")
+    page.wait_for_selector("text=No student matches the search.")
+    page.press(".search-input", "Escape")                # Escape: all again
+    page.wait_for_selector("text=0 of 3 students", state="detached")
+    assert page.locator(".grades-table tbody tr").count() == 3
+    assert not errors
+    ctx.close()
+
+
 def test_absent_does_not_count(server, browser):
     url, _ = server
     ctx, page, errors = open_app(browser, url)

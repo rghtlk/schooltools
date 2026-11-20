@@ -909,9 +909,13 @@ export function weightForShare(pct, rest, current) {
   return Math.round(((pct * rest) / (100 - pct)) * 10000) / 10000;
 }
 
-export function gradesTable(course) {
+// show: a filter on the students shown (the name search); the export is
+// always of the whole class.
+export function gradesTable(course, { show = null } = {}) {
   const { cats, subs, rows, days } = computeGrades(course);
   const sorted = [...rows].sort((a, b) => m.byName(a.student, b.student));
+  const shown = show ? sorted.filter((r) => show(r.student)) : sorted;
+  const columns = 3 + cats.reduce((a, c) => a + 1 + (c.kind === 'participation' ? 0 : subs.get(c.id).length), 0);
   const weights = cats.map((c) => num(c.weight) ?? 0);
   const wsum = weights.reduce((a, b) => a + b, 0);
   const mode = showMode();
@@ -1098,7 +1102,7 @@ export function gradesTable(course) {
             ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => subHead(c, s))),
             totalHead(c),
           ]))),
-      h('tbody', sorted.map((r) => h('tr', {},
+      h('tbody', !shown.length ? h('tr', h('td', { colSpan: columns, class: 'muted' }, 'No student matches the search.')) : shown.map((r) => h('tr', {},
         h('td', r.student.lastName, ' ', h('span', { class: 'muted' }, r.student.firstName)),
         cats.map((c) => [
           ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => (r.absent.has(s.id)

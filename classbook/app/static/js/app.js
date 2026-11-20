@@ -18,7 +18,7 @@ import { h, prefs, display, face, toggle, toast, field, page, syncPill, go, link
 
 const main = document.getElementById('main');
 const sheetRoot = document.getElementById('sheet');
-const ui = { sheet: null, selected: null, sort: prefs.get('sort', { key: 'name', dir: 1 }), expanded: new Set() };
+const ui = { sheet: null, selected: null, sort: prefs.get('sort', { key: 'name', dir: 1 }), expanded: new Set(), search: new Map() };   // search: course id → names typed in its summary
 let isLocal = false;   // a browser on the computer running Classbook
 
 // --- routing -----------------------------------------------------------------
@@ -847,6 +847,23 @@ function summaryScreen(course, q) {
   const to = q.get('to') || '';
   const tab = q.get('tab') || 'totals';
   const { rows, dates } = m.summarise(course, from, to);
+  // The name search: only filters what is shown — averages and exports stay
+  // over the whole class.
+  const query = ui.search.get(course.id) || '';
+  const show = m.nameFilter(query);
+  const visible = (r) => !show || show(r.student);
+  const setQuery = (v) => { if (v) ui.search.set(course.id, v); else ui.search.delete(course.id); render(); };
+  const total = m.students(course.classId).length;
+  const matching = show ? m.students(course.classId).filter(show).length : total;
+  const searchBar = h('div', { class: 'toolbar' },
+    h('input', {
+      type: 'search', class: 'search-input', placeholder: 'Find a student…', value: query, autocomplete: 'off', spellcheck: false,
+      'aria-label': 'Show only students whose name contains', dataset: { focusKey: 'summary-search' },
+      oninput: (e) => setQuery(e.target.value),
+      onkeydown: (e) => { if (e.key === 'Escape' && e.target.value) { e.preventDefault(); setQuery(''); } },
+    }),
+    show ? h('span', { class: 'muted small' }, `${matching} of ${total} ${total === 1 ? 'student' : 'students'}`) : null);
+  const noMatch = (cols) => h('tr', h('td', { colSpan: cols, class: 'muted' }, `No student matches “${query}”.`));
   // Rows coloured like the marking tiles: green above the class average of
   // + and ★ minus −, red below — over the range shown.
   const colours = prefs.get('showStanding', true);
@@ -908,7 +925,7 @@ function summaryScreen(course, q) {
       class: `${key === ui.sort.key ? 'sorted' : ''} ${key === 'name' ? '' : 'num'}`,
       onclick: () => sortBy(key),
     }, label, key === ui.sort.key ? (ui.sort.dir > 0 ? ' ▲' : ' ▼') : '')))),
-    h('tbody', rows.flatMap((r) => {
+    h('tbody', rows.some(visible) ? rows.filter(visible).flatMap((r) => {
       const open = ui.expanded.has(r.student.id);
       const net = r.plus + r.star - r.minus;
       return [
@@ -927,11 +944,11 @@ function summaryScreen(course, q) {
           h('td', { class: 'num muted' }, r.last ? m.formatDate(r.last, { day: 'numeric', month: 'numeric' }) : '')),
         open && history(r),
       ];
-    }))));
+    }) : noMatch(cols.length))));
 
   const byDate = dates.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'matrix' },
     h('thead', h('tr', h('th', 'Student'), dates.map((d) => h('th', { class: 'num' }, m.formatDate(d, { day: 'numeric', month: 'numeric' }))))),
-    h('tbody', [...rows].sort((a, b) => m.byName(a.student, b.student)).map((r) => h('tr',
+    h('tbody', !rows.some(visible) ? noMatch(dates.length + 1) : [...rows].filter(visible).sort((a, b) => m.byName(a.student, b.student)).map((r) => h('tr',
       h('th', { style: rowTint(r.student.id) ? { background: rowTint(r.student.id) } : null }, r.student.lastName, ' ', h('span', { class: 'muted' }, r.student.firstName)),
       dates.map((d) => h('td', { class: 'num' }, dayCell(r.byDate.get(d))))))))) : h('p', { class: 'empty' }, 'Nothing recorded in this range.');
 
@@ -961,8 +978,9 @@ function summaryScreen(course, q) {
       h('a', { href: '#', class: tab === 'totals' ? 'active' : '', onclick: (e) => { e.preventDefault(); setQ({ tab: 'totals' }); } }, 'Totals'),
       h('a', { href: '#', class: tab === 'dates' ? 'active' : '', onclick: (e) => { e.preventDefault(); setQ({ tab: 'dates' }); } }, 'By date'),
       h('a', { href: '#', class: tab === 'grades' ? 'active' : '', onclick: (e) => { e.preventDefault(); setQ({ tab: 'grades' }); } }, 'Grades')),
+    searchBar,
     // Grades always cover the whole course: no date range, its own buttons.
-    tab === 'grades' ? gr.gradesTable(course) : [
+    tab === 'grades' ? gr.gradesTable(course, { show }) : [
       tab === 'dates' ? byDate : totals,
       h('p', { class: 'hint' }, `${dates.length} ${dates.length === 1 ? 'day' : 'days'} with records. A = absent, ✎ = comment (hover or tap a row for the text).`,
         colours ? ` Green / red: above / below the class average (${avg}) of ${m.symbols().plus} and ${m.symbols().star} minus ${m.symbols().minus}${from || to ? ' in this range' : ''}.` : ''),

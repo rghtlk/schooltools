@@ -357,6 +357,13 @@ file, and who is in the file but not in the class. Otherwise a preview shows
 every match; those that are not exactly the same name are highlighted to
 check. Importing into a submission that already has points asks first.
 
+**Find a student…** above the Summary's tables (Totals, By date, Grades)
+shows only the students whose name contains what is typed — every word, in
+the first or last name, case and accents aside (`mul eri` finds Erika Müller).
+It stays while switching between the three; Escape or ✕ clears it. Only the
+rows shown change: the class average and all exports are still of the
+whole class.
+
 **Summary → Grades** shows it all in one table: per category each submission's
 result and the category's, then the final % and the grade — and *Export grades
 (CSV)*. *Show* switches between **percent**, **points** (points / max points;
