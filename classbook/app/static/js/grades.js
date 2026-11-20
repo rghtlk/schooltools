@@ -4,7 +4,7 @@
 //
 //   categories   {courseId, name, weight, position, kind?}   kind "participation": built in,
 //                                                          id = course|participation
-//   submissions  {courseId, categoryId, name, maxPoints, date, position}
+//   submissions  {courseId, categoryId, name, maxPoints, date, position, weight?}
 //   scores       {courseId, submissionId, studentId, points, absent?, missing?}  id = submission|student
 //
 // A student without points for a submission is not graded on it: it does not
@@ -15,7 +15,9 @@
 //
 //   participation %  = (● + ★) / (● + ★ + ✕), over the whole course
 //   submission %     = 100 · points / max points
-//   category %       = Σ points / Σ max points, over the submissions graded
+//   category %       = Σ w · submission % / Σ w, over the submissions graded, where
+//                      w = the submission's weight, or its max points when it has
+//                      none — so by default Σ points / Σ max points
 //   final %          = Σ weight · category % / Σ weight, over the categories with a value
 //   grade            = from the course's scale (default 87.5 / 75 / 62.5 / 50 % for 1–4)
 //
@@ -24,7 +26,7 @@
 
 import * as db from './db.js';
 import * as m from './model.js';
-import { h, toast, field, page, link, go, hooks } from './ui.js';
+import { h, toast, field, page, link, go, hooks, prefs } from './ui.js';
 import { courseTabs } from './planviews.js';
 import { teachingDays } from './plan.js';
 
@@ -36,7 +38,8 @@ const num = (v) => {
   const n = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(',', '.'));
   return Number.isFinite(n) ? n : null;
 };
-const fmt = (v, digits = 1) => (v == null ? '–' : `${v.toFixed(digits).replace(/\.0+$/, '')}`);
+// Trailing zeros dropped: 6.50 → 6.5, 7.00 → 7.
+const fmt = (v, digits = 1) => (v == null ? '–' : v.toFixed(digits).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, ''));
 
 // --- the model ---------------------------------------------------------------
 
@@ -67,6 +70,12 @@ export function setAbsentFrom(sub, studentId, on) {
   return db.put('scores', { courseId: sub.courseId, submissionId: sub.id, studentId, points: null, absent: true }, id);
 }
 
+// A submission's weight within its category: as set, else its max points.
+export const subWeight = (sub) => num(sub.weight) ?? num(sub.maxPoints) ?? 0;
+export const hasOwnWeight = (sub) => num(sub.weight) != null;
+// null (an empty field) goes back to "by max points".
+export const setSubWeight = (sub, weight) => db.patch('submissions', sub.id, { weight: weight == null ? null : Math.max(0, weight) });
+
 export function setWeight(course, cat, weight) {
   if (cat.kind === 'participation') {
     return db.put('categories', { courseId: course.id, kind: 'participation', name: 'Participation', weight, position: 0 }, partId(course.id));
@@ -82,44 +91,65 @@ export function gradeFor(course, pct) {
   return 5;
 }
 
+// Over the whole course: the marks of each kind, the positive ones of all, and
+// the days absent.
+export function participationCounts(course, studentId) {
+  const n = { plus: 0, star: 0, minus: 0 };
+  for (const e of m.entries(course.id, (x) => x.studentId === studentId)) if (e.kind in n) n[e.kind]++;
+  const absent = new Set(m.absences(course.id, (a) => a.studentId === studentId).map((a) => a.date)).size;
+  return { ...n, absent, good: n.plus + n.star, all: n.plus + n.star + n.minus };
+}
 export function participationPct(course, studentId) {
-  let good = 0;
-  let bad = 0;
-  for (const e of m.entries(course.id, (x) => x.studentId === studentId)) {
-    if (e.kind === 'plus' || e.kind === 'star') good++;
-    else if (e.kind === 'minus') bad++;
-  }
-  return good + bad ? (100 * good) / (good + bad) : null;
+  const { good, all } = participationCounts(course, studentId);
+  return all ? (100 * good) / all : null;
 }
 
-// Every student's percentages: per submission, per category, final, grade.
+// Every student's percentages: per submission, per category, final, grade —
+// and the points behind them (perSubPts: points; perCatPts: {got, max}, for
+// participation the positive marks of all marks; marks: participation's counts
+// of ● ★ ✕ and days absent), and `days`: the days with anything recorded.
 export function computeGrades(course) {
   const cats = categories(course);
   const subs = new Map(cats.map((c) => [c.id, c.kind === 'participation' ? [] : submissions(c.id)]));
   const rows = m.students(course.classId).map((s) => {
     const perSub = {};
     const perCat = {};
+    const perSubPts = {};
+    const perCatPts = {};
+    let marks = null;
     const absent = new Set();   // submission ids
     const missing = new Set();
     let acc = 0;
     let wsum = 0;
     for (const c of cats) {
       let pct = null;
-      if (c.kind === 'participation') pct = participationPct(course, s.id);
-      else {
+      if (c.kind === 'participation') {
+        marks = participationCounts(course, s.id);
+        const { good, all } = marks;
+        pct = all ? (100 * good) / all : null;
+        perCatPts[c.id] = all ? { got: good, max: all } : null;
+      } else {
         let got = 0;
         let max = 0;
+        let acc2 = 0;
+        let w2 = 0;
+        let any = false;
         for (const sub of subs.get(c.id)) {
           const p = scoreOf(sub.id, s.id);
           const mx = num(sub.maxPoints);
           if (absentFrom(sub.id, s.id)) absent.add(sub.id);
           if (missingFrom(sub.id, s.id)) missing.add(sub.id);
+          perSubPts[sub.id] = p;
           if (p == null || !mx) { perSub[sub.id] = null; continue; }
           perSub[sub.id] = (100 * p) / mx;
           got += p;
           max += mx;
+          any = true;
+          const w = subWeight(sub);
+          if (w > 0) { acc2 += w * perSub[sub.id]; w2 += w; }
         }
-        pct = max ? (100 * got) / max : null;
+        pct = w2 ? acc2 / w2 : null;
+        perCatPts[c.id] = any ? { got, max } : null;
       }
       perCat[c.id] = pct;
       const w = num(c.weight) ?? 0;
@@ -127,9 +157,9 @@ export function computeGrades(course) {
     }
     // Rounded once, as it is shown: the grade follows the number on screen.
     const final = wsum ? Math.round((acc / wsum) * 10) / 10 : null;
-    return { student: s, perSub, perCat, absent, missing, final, grade: gradeFor(course, final) };
+    return { student: s, perSub, perCat, perSubPts, perCatPts, marks, absent, missing, final, grade: gradeFor(course, final) };
   });
-  return { cats, subs, rows };
+  return { cats, subs, rows, days: m.recordedDays(course).length };
 }
 
 // Removing things together with what hangs off them.
@@ -162,18 +192,36 @@ function deleteCategory(cat) {
 
 // --- CSV ---------------------------------------------------------------------
 
-// RFC 4180, with the separator guessed from the header line (, ; or tab).
+// RFC 4180, separated by , ; or tab. The header is the first line — or, when
+// lines come before it (Moodle's attendance export starts with "Kurs …",
+// "Gruppe …"), the first line with a surname and a first-name column.
 export function parseCsv(text) {
   text = text.replace(/^﻿/, '');
   // Excel sometimes writes the separator into a first line of its own: "sep=;".
   let forced = null;
   const sep = text.match(/^sep=(.)\r?\n/i);
   if (sep) { forced = sep[1]; text = text.slice(sep[0].length); }
-  // The separator: whichever of , ; tab occurs most in the header line —
+  // The separator: whichever of , ; tab occurs most in the first line —
   // counted outside quotes, so a quoted title with commas does not mislead.
+  // Before that, though, one with which a line names both name columns.
   const firstLine = text.split(/\r?\n/, 1)[0] || '';
   const count = (ch) => { let n = 0; let q = false; for (const c of firstLine) { if (c === '"') q = !q; else if (!q && c === ch) n++; } return n; };
-  const delim = forced || [';', '\t', ','].sort((a, b) => count(b) - count(a))[0];
+  const candidates = forced ? [forced] : [';', '\t', ','].sort((a, b) => count(b) - count(a));
+  const cleanRow = (r) => r.map((c) => c.replace(/\u00a0/g, ' ').trim());
+  const named = (r) => { const n = guessNameColumns(cleanRow(r)); return n.first >= 0 && n.last >= 0; };
+  let best = null;
+  for (const delim of candidates) {
+    const kept = splitRows(text, delim).filter((r) => r.some((c) => c.trim() !== ''));
+    const at = kept.slice(0, 30).findIndex(named);
+    if (at >= 0) { best = { delim, kept, at }; break; }
+    if (!best) best = { delim, kept, at: 0 };
+  }
+  const { delim, kept, at } = best;
+  if (kept.length - at < 2) throw new Error('The file has no rows below its header.');
+  return { delim, header: cleanRow(kept[at]), rows: kept.slice(at + 1) };
+}
+
+function splitRows(text, delim) {
   const rows = [];
   let row = [];
   let cell = '';
@@ -193,20 +241,28 @@ export function parseCsv(text) {
     } else { cell += ch; atStart = false; }
   }
   if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
-  const kept = rows.filter((r) => r.some((c) => c.trim() !== ''));
-  if (kept.length < 2) throw new Error('The file has no rows below its header.');
-  const header = kept[0].map((c) => c.replace(/ /g, ' ').trim());
-  return { delim, header, rows: kept.slice(1) };
+  return rows;
 }
 
-// "", "-" → no points; "9.5" / "9,5" → 9.5; anything else → NaN (an error).
+// "", "-" → no points; "9.5" / "9,5" → 9.5; with the maximum, "12,5 / 14" or
+// as in Moodle's attendance "G (5,5/7)" → 12.5 and 5.5; anything else → NaN (an error).
+const NUMBER = '[-+]?\\d+(?:[.,]\\d+)?';
+const OUT_OF = new RegExp(`^(?:[A-Za-zÄÖÜäöü]{1,3}\\(?)?(${NUMBER})/(${NUMBER})\\)?$`);
+const plainOf = (v) => String(v ?? '').replace(/\u00a0/g, ' ').trim();
 export function parsePoints(v) {
-  const s = String(v ?? '').replace(/ /g, ' ').trim();
+  const s = plainOf(v);
   if (!s || /^[-–—]$/.test(s)) return null;
   const plain = s.replace(/\s/g, '');
+  const outOf = plain.match(OUT_OF);
+  if (outOf) return Number(outOf[1].replace(',', '.'));
   // Only plain numbers: "0x10" or "1e3" are not points someone typed.
   if (!/^[-+]?\d+(?:[.,]\d+)?$/.test(plain)) return NaN;
   return Number(plain.replace(',', '.'));
+}
+// The maximum a value gives with it ("12,5 / 14" → 14), else null.
+export function maxOfPoints(v) {
+  const outOf = plainOf(v).replace(/\s/g, '').match(OUT_OF);
+  return outOf ? Number(outOf[2].replace(',', '.')) : null;
 }
 
 // "Aufgabe: NSCSU01: Labor … (Punkte)" → "NSCSU01: Labor …"
@@ -319,6 +375,30 @@ export function matchNames(students, people) {
 
 const imp = { courseId: null, data: null };   // the CSV being imported (in memory only)
 
+// Weight fields, shared by the Grades tab and the summary. Inside clickable
+// rows, so a click into them does not open the row.
+const stop = (e) => e.stopPropagation();
+function catWeightInput(course, c, extra = {}) {
+  return h('input', {
+    type: 'number', min: 0, step: 'any', value: num(c.weight) ?? 0, class: 'weight-input', 'aria-label': `Weight of ${c.name}`,
+    dataset: { focusKey: `w-${c.id}` }, onclick: stop, ...extra,
+    onchange: (e) => { const w = Math.max(0, num(e.target.value) ?? 0); setWeight(course, c, w); },
+  });
+}
+function subWeightInput(sub, extra = {}) {
+  return h('input', {
+    type: 'number', min: 0, step: 'any', value: hasOwnWeight(sub) ? num(sub.weight) : '', placeholder: fmt(num(sub.maxPoints), 2),
+    class: 'weight-input', 'aria-label': `Weight of ${sub.name}`, title: 'Weight within the category — empty: its max points',
+    dataset: { focusKey: `sw-${sub.id}` }, onclick: stop, ...extra,
+    onchange: (e) => {
+      const raw = e.target.value.trim();
+      const w = raw === '' ? null : num(raw);
+      if (raw !== '' && w == null) { e.target.value = hasOwnWeight(sub) ? num(sub.weight) : ''; return; }
+      setSubWeight(sub, w);
+    },
+  });
+}
+
 export function gradesScreen(course) {
   const cls = db.get('classes', course.classId);
   const cats = categories(course);
@@ -326,11 +406,7 @@ export function gradesScreen(course) {
   const wsum = weights.reduce((a, b) => a + b, 0);
   const studs = m.students(course.classId);
 
-  const weightInput = (c) => h('input', {
-    type: 'number', min: 0, step: 'any', value: num(c.weight) ?? 0, class: 'weight-input', 'aria-label': `Weight of ${c.name}`,
-    dataset: { focusKey: `w-${c.id}` },
-    onchange: (e) => { const w = Math.max(0, num(e.target.value) ?? 0); setWeight(course, c, w); },
-  });
+  const weightInput = (c) => catWeightInput(course, c);
 
   const catRow = (c, i) => h('tr', {},
     h('td', c.kind === 'participation'
@@ -358,8 +434,11 @@ export function gradesScreen(course) {
     return h('div', { class: 'card' },
       h('h2', c.name, h('span', { class: 'muted small' }, `  · weight ${fmt(num(c.weight) ?? 0, 2)}`)),
       subs.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'summary' },
-        h('thead', h('tr', h('th', 'Submission'), h('th', 'Date'), h('th', { class: 'num' }, 'Max'), h('th', { class: 'num' }, 'Graded'), h('th', { class: 'num' }, 'Average'))),
+        h('thead', h('tr', h('th', 'Submission'), h('th', 'Date'), h('th', { class: 'num' }, 'Max'),
+          h('th', { class: 'num', title: 'Weight within the category; empty = by max points' }, 'Weight'), h('th', { class: 'num' }, 'Share'),
+          h('th', { class: 'num' }, 'Graded'), h('th', { class: 'num' }, 'Average'))),
         h('tbody', subs.map((s) => {
+          const wtotal = subs.reduce((a, x) => a + subWeight(x), 0);
           const pts = studs.map((st) => scoreOf(s.id, st.id)).filter((p) => p != null);
           const away = studs.filter((st) => absentFrom(s.id, st.id)).length;
           const lacking = studs.filter((st) => missingFrom(s.id, st.id)).length;
@@ -368,6 +447,8 @@ export function gradesScreen(course) {
             h('td', link(`/course/${course.id}/grades/${s.id}`, s.name)),
             h('td', { class: 'muted' }, s.date ? m.formatDate(s.date, { day: 'numeric', month: 'short', year: 'numeric' }) : ''),
             h('td', { class: 'num' }, fmt(num(s.maxPoints), 2)),
+            h('td', { class: 'num' }, subWeightInput(s)),
+            h('td', { class: 'num muted' }, wtotal ? `${fmt((100 * subWeight(s)) / wtotal, 0)} %` : '–'),
             h('td', { class: 'num' }, `${pts.length} / ${studs.length}`, away ? h('span', { class: 'away small' }, ` · ${away} absent`) : null,
               lacking ? h('span', { class: 'missing small' }, ` · ${lacking} missing`) : null),
             h('td', { class: 'num' }, avg == null ? '–' : `${fmt(avg)} %`));
@@ -494,7 +575,7 @@ export function submissionScreen(course, sub) {
 function importCard(course, cats) {
   const d = imp.courseId === course.id ? imp.data : null;
   const pick = h('input', {
-    type: 'file', accept: '.csv,text/csv,text/plain', class: 'hidden',
+    type: 'file', accept: '.csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain', class: 'hidden',
     onchange: async (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -511,7 +592,7 @@ function importCard(course, cats) {
   if (!cats.length) return card(h('p', { class: 'muted' }, 'Add a category first (e.g. Exams); the points are imported into one of its submissions.'));
   if (!d) {
     return card(
-      h('p', { class: 'hint' }, 'E.g. a grade export from Moodle. You choose the column with the points; the names in the file are matched to the class. Students of the class not in the file can be marked absent, and an empty or “-” value is marked missing; a name in the file that is not in the class stops the import.'),
+      h('p', { class: 'hint' }, 'E.g. a grade or attendance export from Moodle — separated by commas, semicolons or tabs; lines above the header are skipped. You choose the column with the points; the names in the file are matched to the class. Students of the class not in the file can be marked absent, and an empty or “-” value is marked missing; a name in the file that is not in the class stops the import.'),
       pick, h('button', { class: 'primary', onclick: () => pick.click() }, 'Choose a CSV file…'));
   }
 
@@ -520,6 +601,11 @@ function importCard(course, cats) {
     onchange: (e) => {
       const i = +e.target.value;
       const extra = key === 'pointsCol' && i >= 0 && !d.subName ? { subName: columnTitle(d.header[i]) } : {};
+      // "12,5 / 14": the file gives the maximum — taken when it is the same throughout.
+      if (key === 'pointsCol' && i >= 0) {
+        const maxes = [...new Set(d.rows.map((r) => maxOfPoints(r[i])).filter((v) => v != null))];
+        if (maxes.length === 1 && (!d.max || d.maxFromFile)) Object.assign(extra, { max: String(maxes[0]), maxFromFile: true });
+      }
       set({ [key]: i, ...extra });
     },
   },
@@ -555,9 +641,10 @@ function importCard(course, cats) {
       parts.push(h('div', { class: 'row-buttons' },
         h('label', { class: 'size' }, 'Category', h('select', { onchange: (e) => set({ categoryId: e.target.value }) }, cats.map((c) => h('option', { value: c.id, selected: c.id === d.categoryId }, c.name)))),
         h('label', { class: 'size' }, 'Name', h('input', { value: d.subName, dataset: { focusKey: 'imp-name' }, oninput: (e) => { d.subName = e.target.value; } })),
-        h('label', { class: 'size' }, 'Max points', h('input', { type: 'number', min: 0, step: 'any', value: d.max, placeholder: `≥ ${fmt(highest, 2)}`, class: 'weight-input', dataset: { focusKey: 'imp-max' }, oninput: (e) => { d.max = e.target.value; } })),
+        h('label', { class: 'size' }, 'Max points', h('input', { type: 'number', min: 0, step: 'any', value: d.max, placeholder: `≥ ${fmt(highest, 2)}`, class: 'weight-input', dataset: { focusKey: 'imp-max' }, oninput: (e) => { d.max = e.target.value; d.maxFromFile = false; } })),
         h('label', { class: 'size' }, 'Date', h('input', { type: 'date', value: d.date, oninput: (e) => { d.date = e.target.value; } }))),
-      h('p', { class: 'hint' }, `The file has no maximum; its highest value in this column is ${fmt(highest, 2)}.`));
+      h('p', { class: 'hint' }, d.maxFromFile && d.max ? `Max points as given in the file (“… / ${d.max}”); the highest value in this column is ${fmt(highest, 2)}.`
+        : `The file has no maximum; its highest value in this column is ${fmt(highest, 2)}.`));
     }
     if (bad) parts.push(h('p', { class: 'error' }, `${bad} ${bad === 1 ? 'value is' : 'values are'} not a number in this column — choose another column.`));
 
@@ -798,28 +885,164 @@ export function overviewButton(course) {
 }
 
 // --- in the summary ----------------------------------------------------------
+//
+// Per grade the percentage, the points (points / max), or both — a per-device
+// choice, for all columns ("Show") and, overriding it, per column (the chip in
+// the column head; keys 's-<submission id>', 'c-<category id>'). The shares in the table head (of a category in the final grade, of a
+// submission in its category) are clicked to type a new one: that item's
+// weight is set so it gets exactly that share, the others' weights stay.
+
+export const SHOW_MODES = [['pct', 'Percent'], ['points', 'Points'], ['both', 'Points and percent']];
+const validMode = (v) => SHOW_MODES.some(([k]) => k === v);
+const showMode = () => { const v = prefs.get('gradesShow', 'pct'); return validMode(v) ? v : 'pct'; };
+const columnModes = () => { const v = prefs.get('gradesShowCols', {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; };
+// Participation has one view more: its marks counted (● ★ ✕, days absent).
+const PART_MODES = [...SHOW_MODES, ['counts', 'Counts of marks and absences']];
+const CHIP = { pct: '%', points: 'pts', both: 'pts + %', counts: '● ★ ✕ A' };
+let editingShare = null;   // 'c-<id>' / 's-<id>': the share being typed
+
+// The weight that gives item i the share pct (0–100) next to the others'
+// weights `rest`; null when that cannot be (100 % with others counting).
+export function weightForShare(pct, rest, current) {
+  if (rest <= 0) return pct > 0 ? (current > 0 ? current : 1) : 0;
+  if (pct >= 100) return null;
+  return Math.round(((pct * rest) / (100 - pct)) * 10000) / 10000;
+}
 
 export function gradesTable(course) {
-  const { cats, subs, rows } = computeGrades(course);
+  const { cats, subs, rows, days } = computeGrades(course);
   const sorted = [...rows].sort((a, b) => m.byName(a.student, b.student));
   const weights = cats.map((c) => num(c.weight) ?? 0);
   const wsum = weights.reduce((a, b) => a + b, 0);
-  const share = (i) => (wsum ? `${fmt((100 * weights[i]) / wsum, 0)} %` : '–');
-  const pctCell = (v, cls = '') => h('td', { class: `num ${cls}` }, v == null ? '–' : fmt(v, 0));
+  const mode = showMode();
+  const overrides = columnModes();
+  const partKey = `c-${partId(course.id)}`;
+  const modesOf = (key) => (key === partKey ? PART_MODES : SHOW_MODES);
+  const modeOf = (key) => (modesOf(key).some(([k]) => k === overrides[key]) ? overrides[key] : mode);
+  const countsIn = (key) => modeOf(key) === 'counts';
+  const ptsIn = (key) => modeOf(key) === 'points' || modeOf(key) === 'both';
+  const pctIn = (key) => modeOf(key) === 'pct' || modeOf(key) === 'both';
+  const sym = m.symbols();
+  const anyPts = cats.some((c) => ptsIn(`c-${c.id}`) || (c.kind !== 'participation' && subs.get(c.id).some((s) => ptsIn(`s-${s.id}`))));
+  // The column's display, clicked through % → pts → pts + %. Back at the
+  // default of "Show", the column simply follows it again.
+  const modeChip = (key) => {
+    const cur = modeOf(key);
+    const list = modesOf(key);
+    const i = list.findIndex(([k]) => k === cur);
+    const [next, nextLabel] = list[(i + 1) % list.length];
+    return h('button', {
+      type: 'button', class: `mode-chip${key in overrides ? ' own' : ''}`,
+      title: `Shown: ${list[i][1]} — click for ${nextLabel}`, 'aria-label': `Show this column as ${nextLabel}`,
+      onclick: (e) => {
+        e.stopPropagation();
+        const o = { ...columnModes() };
+        if (next === mode) delete o[key]; else o[key] = next;
+        prefs.set('gradesShowCols', o);
+        hooks.render();
+      },
+    }, CHIP[cur]);
+  };
+  // A share, clickable to type a new one. set(pct) → a promise, or a message.
+  const shareField = (key, pct, label, set, { allowEmpty = false } = {}) => {
+    const fk = `share-${key}`;
+    if (editingShare !== key) {
+      return h('button', {
+        type: 'button', class: 'share', title: `${label}: click to change the share`,
+        onclick: (e) => {
+          e.stopPropagation();
+          editingShare = key;
+          hooks.render();
+          requestAnimationFrame(() => { const el = document.querySelector(`[data-focus-key="${fk}"]`); el?.focus(); el?.select(); });
+        },
+      }, pct == null ? '– %' : `${fmt(pct, 0)} %`);
+    }
+    let done = false;
+    const finish = (e, commit) => {
+      if (done) return;
+      done = true;
+      editingShare = null;
+      const raw = e.target.value.trim();
+      if (commit && raw === '' && allowEmpty) { set(null); return; }
+      const v = num(raw);
+      if (commit && v != null && v >= 0 && v <= 100 && (pct == null || Math.abs(v - pct) >= 0.05)) {
+        const msg = set(v);
+        if (typeof msg === 'string') toast(msg);
+      }
+      hooks.render();
+    };
+    return h('span', { class: 'share-edit' }, h('input', {
+      type: 'number', min: 0, max: 100, step: 'any', value: pct == null ? '' : fmt(pct, 1), class: 'share-input',
+      'aria-label': `Share of ${label} in %`, dataset: { focusKey: fk },
+      placeholder: allowEmpty ? 'auto' : '',
+      title: allowEmpty ? 'Share in %; empty: by max points' : 'Share in %',
+      onclick: (e) => e.stopPropagation(),
+      onkeydown: (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); finish(e, true); }
+        else if (e.key === 'Escape') { e.preventDefault(); finish(e, false); }
+      },
+      onblur: (e) => finish(e, true),
+    }), ' %');
+  };
+  const catShare = (c, i) => shareField(`c-${c.id}`, wsum ? (100 * weights[i]) / wsum : null, c.name, (pct) => {
+    const w = weightForShare(pct, wsum - weights[i], weights[i]);
+    if (w == null) return 'Only one category can have 100 % — set the others to 0 % first.';
+    return setWeight(course, c, w);
+  });
+  const subShare = (c, s) => {
+    const list = subs.get(c.id);
+    const total = list.reduce((a, x) => a + subWeight(x), 0);
+    return shareField(`s-${s.id}`, total ? (100 * subWeight(s)) / total : null, s.name, (pct) => {
+      if (pct == null) return setSubWeight(s, null);
+      const w = weightForShare(pct, total - subWeight(s), subWeight(s));
+      if (w == null) return 'Only one submission can have 100 % — set the others to 0 % first.';
+      return setSubWeight(s, w);
+    }, { allowEmpty: true });
+  };
+  // pts: {got, max} or null; pct: number or null
+  const countsCell = (n, cls = '') => h('td', { class: `num counts ${cls}` }, n == null ? '–' : [
+    h('span', { class: 'plus', title: `${n.plus} × ${sym.plus}` }, `${sym.plus}${n.plus}`),
+    h('span', { class: 'star', title: `${n.star} × ${sym.star}` }, `${sym.star}${n.star}`),
+    h('span', { class: 'minus', title: `${n.minus} × ${sym.minus}` }, `${sym.minus}${n.minus}`),
+    h('span', { class: n.absent ? 'away' : 'muted', title: `Absent on ${n.absent} of ${days} days with records` }, `A${n.absent}`),
+  ]);
+  const cell = (key, pts, pct, cls = '') => {
+    const showPts = ptsIn(key);
+    const showPct = pctIn(key);
+    if (!showPts) return h('td', { class: `num ${cls}` }, pct == null ? '–' : fmt(pct, 0));
+    if (pts == null || pts.got == null) return h('td', { class: `num ${cls}` }, '–');
+    return h('td', { class: `num ${cls}` }, h('span', { class: 'pts' }, `${fmt(pts.got, 2)} / ${fmt(pts.max, 2)}`),
+      showPct && pct != null ? h('span', { class: 'muted small pct' }, ` ${fmt(pct, 0)} %`) : null);
+  };
 
   const exportCsv = () => {
     const head = ['Surname', 'First name'];
     for (const c of cats) {
-      if (c.kind !== 'participation') for (const s of subs.get(c.id)) head.push(`${c.name}: ${s.name} %`);
-      head.push(`${c.name} %`);
+      if (c.kind !== 'participation') {
+        for (const s of subs.get(c.id)) {
+          if (ptsIn(`s-${s.id}`)) head.push(`${c.name}: ${s.name} points (max ${fmt(num(s.maxPoints), 2)})`);
+          if (pctIn(`s-${s.id}`)) head.push(`${c.name}: ${s.name} %`);
+        }
+      }
+      if (countsIn(`c-${c.id}`)) head.push(`${c.name} Plus`, `${c.name} Star`, `${c.name} Minus`, `${c.name} absent (of ${days} days with records)`);
+      if (ptsIn(`c-${c.id}`)) head.push(...(c.kind === 'participation' ? [`${c.name} positive`, `${c.name} marks`] : [`${c.name} points`, `${c.name} max points`]));
+      if (pctIn(`c-${c.id}`)) head.push(`${c.name} %`);
     }
     head.push('Final %', 'Grade');
     const out = [head];
     for (const r of sorted) {
       const line = [r.student.lastName, r.student.firstName];
       for (const c of cats) {
-        if (c.kind !== 'participation') for (const s of subs.get(c.id)) line.push(r.absent.has(s.id) ? 'absent' : r.missing.has(s.id) ? 'missing' : r.perSub[s.id] == null ? '' : r.perSub[s.id].toFixed(1));
-        line.push(r.perCat[c.id] == null ? '' : r.perCat[c.id].toFixed(1));
+        if (c.kind !== 'participation') {
+          for (const s of subs.get(c.id)) {
+            const flag = r.absent.has(s.id) ? 'absent' : r.missing.has(s.id) ? 'missing' : null;
+            if (ptsIn(`s-${s.id}`)) line.push(flag ?? (r.perSubPts[s.id] == null ? '' : r.perSubPts[s.id]));
+            if (pctIn(`s-${s.id}`)) line.push(flag ?? (r.perSub[s.id] == null ? '' : r.perSub[s.id].toFixed(1)));
+          }
+        }
+        if (countsIn(`c-${c.id}`)) { const n = r.marks; line.push(n.plus, n.star, n.minus, n.absent); }
+        if (ptsIn(`c-${c.id}`)) { const t = r.perCatPts[c.id]; line.push(t ? t.got : '', t ? t.max : ''); }
+        if (pctIn(`c-${c.id}`)) line.push(r.perCat[c.id] == null ? '' : r.perCat[c.id].toFixed(1));
       }
       line.push(r.final == null ? '' : r.final.toFixed(1), r.grade ?? '');
       out.push(line);
@@ -828,19 +1051,52 @@ export function gradesTable(course) {
     m.download(`${`${cls?.name || ''}-${course.name}`.replace(/[^\p{L}\p{N}-]+/gu, '_')}-grades.csv`, m.csv(out));
   };
 
+  const catHead = (c, i) => h('th', { colSpan: (c.kind === 'participation' ? 0 : subs.get(c.id).length) + 1, class: 'cat-head', title: `Weight ${fmt(weights[i], 2)}` },
+    c.name, ' · ', catShare(c, i));
+  const subHead = (c, s) => h('th', { class: 'num sub-head', title: `${s.name} — max ${fmt(num(s.maxPoints), 2)}, weight ${fmt(subWeight(s), 2)}${hasOwnWeight(s) ? '' : ' (by max points)'}` },
+    h('div', { class: 'sub-name' }, s.name),
+    h('div', { class: 'small' }, ptsIn(`s-${s.id}`) ? h('span', { class: 'muted' }, `max ${fmt(num(s.maxPoints), 2)} · `) : null, subShare(c, s)),
+    h('div', modeChip(`s-${s.id}`)));
+  const totalHead = (c) => {
+    const pts = ptsIn(`c-${c.id}`);
+    return h('th', { class: 'num cat-total' },
+      countsIn(`c-${c.id}`)
+        ? [h('div', `${sym.plus} ${sym.star} ${sym.minus} A`), h('div', { class: 'muted small', title: 'Days with at least one mark, comment or absence' }, `${days} ${days === 1 ? 'day' : 'days'} recorded`)]
+        : h('div', c.kind === 'participation'
+          ? (pts ? `${sym.plus}${sym.star} / all` : `% (${sym.plus}${sym.star}/all)`)
+          : (pts ? 'Σ' : 'Σ %')),
+      h('div', modeChip(`c-${c.id}`)));
+  };
+
+  const modeSelect = h('label', { class: 'size' }, 'Show', h('select', {
+    // For all columns: what was set per column gives way.
+    onchange: (e) => { prefs.set('gradesShow', e.target.value); prefs.set('gradesShowCols', {}); hooks.render(); },
+  }, SHOW_MODES.map(([k, label]) => h('option', { value: k, selected: k === mode }, label))));
+  const ownCols = cats.flatMap((c) => [`c-${c.id}`, ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => `s-${s.id}`))])
+    .filter((k) => k in overrides).length;
+  const resetCols = ownCols ? h('button', {
+    class: 'mini ghost', title: 'Show every column as chosen in “Show”',
+    onclick: () => {
+      const o = { ...columnModes() };
+      for (const c of cats) { delete o[`c-${c.id}`]; if (c.kind !== 'participation') for (const s of subs.get(c.id)) delete o[`s-${s.id}`]; }
+      prefs.set('gradesShowCols', o);
+      hooks.render();
+    },
+  }, `${ownCols} ${ownCols === 1 ? 'column' : 'columns'} set apart — reset`) : null;
+
   return [
+    h('div', { class: 'toolbar' }, modeSelect, resetCols),
     h('div', { class: 'table-wrap' }, h('table', { class: 'summary grades-table' },
       h('thead',
         h('tr',
           h('th', { rowSpan: 2 }, 'Student'),
-          cats.map((c, i) => h('th', { colSpan: (c.kind === 'participation' ? 0 : subs.get(c.id).length) + 1, class: 'cat-head' },
-            c.name, h('span', { class: 'muted small' }, ` · ${share(i)}`))),
+          cats.map(catHead),
           h('th', { rowSpan: 2, class: 'num final' }, 'Final %'),
           h('th', { rowSpan: 2, class: 'num final' }, 'Grade')),
         h('tr',
           cats.map((c) => [
-            ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => h('th', { class: 'num sub-head', title: `${s.name} — max ${s.maxPoints}` }, s.name))),
-            h('th', { class: 'num cat-total' }, c.kind === 'participation' ? `% (${m.symbols().plus}${m.symbols().star}/all)` : 'Σ %'),
+            ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => subHead(c, s))),
+            totalHead(c),
           ]))),
       h('tbody', sorted.map((r) => h('tr', {},
         h('td', r.student.lastName, ' ', h('span', { class: 'muted' }, r.student.firstName)),
@@ -848,12 +1104,15 @@ export function gradesTable(course) {
           ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => (r.absent.has(s.id)
             ? h('td', { class: 'num away', title: 'Absent — does not count' }, 'A')
             : r.missing.has(s.id) ? h('td', { class: 'num missing', title: 'Missing: no points in the imported file — does not count' }, 'M')
-              : pctCell(r.perSub[s.id])))),
-          pctCell(r.perCat[c.id], 'cat-total'),
+              : cell(`s-${s.id}`, r.perSubPts[s.id] == null ? null : { got: r.perSubPts[s.id], max: num(s.maxPoints) }, r.perSub[s.id])))),
+          countsIn(`c-${c.id}`) ? countsCell(r.marks, 'cat-total') : cell(`c-${c.id}`, r.perCatPts[c.id], r.perCat[c.id], 'cat-total'),
         ]),
         h('td', { class: 'num final' }, r.final == null ? '–' : h('strong', fmt(r.final, 1))),
         h('td', { class: `num final grade grade-${r.grade ?? 'none'}` }, r.grade ?? '–')))))),
-    h('p', { class: 'hint' }, 'Percentages over the whole course. A = absent, M = missing (no points in the imported file). A submission without points — absent, missing or not graded — does not count; a category without any result is left out of that student’s final grade. Weights, submissions and the scale: the Grades tab of the course.'),
+    h('p', { class: 'hint' }, 'Percentages over the whole course. A = absent, M = missing (no points in the imported file). A submission without points — absent, missing or not graded — does not count; a category without any result is left out of that student’s final grade.',
+      ' The chip under a column head switches that column between %, points and both — participation also to its counts of marks and days absent.',
+      anyPts ? ' Σ: the points of the graded submissions, of their max points — the category % weighs them by the submission weights.' : '',
+      ' Click a share in the head to change it: a category’s share of the final grade, a submission’s share within its category (empty: by max points, so a 50-point exam counts five times a 10-point quiz); 0 % leaves it out. Submissions and the scale: the Grades tab of the course.'),
     h('div', { class: 'row-buttons' },
       link(`/course/${course.id}/grades`, 'Categories, weights and points →'),
       h('button', { onclick: exportCsv }, 'Export grades (CSV)'),

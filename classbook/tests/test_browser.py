@@ -124,6 +124,36 @@ def test_csv_parsing_and_name_matching(server, browser):
     ctx.close()
 
 
+def test_tab_separated_with_lines_above_the_header(server, browser):
+    # As Moodle's attendance export: tabs, "Kurs"/"Gruppe" lines and an empty
+    # line before the header, points as "12,5 / 14" and per date "G (5,5/7)".
+    text = "\n".join([
+        "Kurs\tKURS_1", "Gruppe\t2X", "",
+        "Nachname\tVorname\tGruppen\tTeilnehmer-ID\t1. Okt.. 2026 10:45 2X\t\tV\tA\tPunkte\tProzentsatz",
+        "MUSTER\tErika\t2X, Team_A\t1007\tG (5,5/7)\tbonus\t1\t0\t12,5 / 14\t89,3",
+        "PROBE\tMax\t2X\t1689\tA (0/7)\t\t0\t1\t7 / 14\t50,0",
+        "",
+    ])
+    url, _ = server
+    ctx, page, errors = open_app(browser, url)
+    r = page.evaluate("""async (t) => { const g = await import('/js/grades.js');
+      const p = g.parseCsv(t);
+      const col = (name) => p.header.indexOf(name);
+      return { delim: p.delim, header: p.header.slice(0, 2), n: p.rows.length, names: g.guessNameColumns(p.header),
+        points: p.rows.map(r => g.parsePoints(r[col('Punkte')])), max: p.rows.map(r => g.maxOfPoints(r[col('Punkte')])),
+        day: p.rows.map(r => g.parsePoints(r[4])), dayMax: g.maxOfPoints(p.rows[0][4]),
+        pct: p.rows.map(r => g.parsePoints(r[col('Prozentsatz')])),
+        plain: [g.maxOfPoints('9,5'), ...['bonus', '1 / 2 / 3'].map(v => Number.isNaN(g.parsePoints(v)) ? 'NaN' : g.parsePoints(v))] }; }""", text)
+    assert r["delim"] == "\t" and r["header"] == ["Nachname", "Vorname"] and r["n"] == 2
+    assert r["names"] == {"first": 1, "last": 0}
+    assert r["points"] == [12.5, 7] and r["max"] == [14, 14]
+    assert r["day"] == [5.5, 0] and r["dayMax"] == 7
+    assert r["pct"] == [89.3, 50]
+    assert r["plain"] == [None, "NaN", "NaN"]   # a plain number has no max; text stays an error
+    assert not errors
+    ctx.close()
+
+
 def test_grades_follow_the_rounded_percentage(server, browser):
     url, _ = server
     ctx, page, errors = open_app(browser, url)
@@ -142,6 +172,129 @@ def test_grades_follow_the_rounded_percentage(server, browser):
       return g.computeGrades(db.get('courses', courseId)).rows.map(r => [r.student.firstName, r.final, r.grade]);
     }""")
     assert sorted(r) == [["A", 87.5, 1], ["B", 50, 4]]
+    assert not errors
+    ctx.close()
+
+
+def test_submission_weights(server, browser):
+    url, _ = server
+    ctx, page, errors = open_app(browser, url)
+    r = page.evaluate("""async () => {
+      const db = await import('/js/db.js'); const g = await import('/js/grades.js');
+      const classId = await db.put('classes', { name: 'W', rows: 1, cols: 1 });
+      const [a] = await db.write([{ tbl: 'students', data: { classId, firstName: 'A', lastName: 'A', photo: null, seat: null } }]);
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      const course = db.get('courses', courseId);
+      await g.setWeight(course, g.categories(course)[0], 0);   // participation out
+      const catId = await db.put('categories', { courseId, name: 'Tests', weight: 1, position: 1 });
+      const t1 = db.get('submissions', await db.put('submissions', { courseId, categoryId: catId, name: 'T1', maxPoints: 10, date: '', position: 1 }));
+      const t2 = db.get('submissions', await db.put('submissions', { courseId, categoryId: catId, name: 'T2', maxPoints: 40, date: '', position: 2 }));
+      await g.setScore(t1, a, 10);   // 100 %
+      await g.setScore(t2, a, 20);   //  50 %
+      const row = () => g.computeGrades(course).rows[0];
+      const out = { byMax: row().perCat[catId], pts: row().perCatPts[catId], subPts: row().perSubPts[t2.id] };
+      await g.setSubWeight(t1, 1); await g.setSubWeight(db.get('submissions', t2.id), 1);
+      out.equal = row().perCat[catId];
+      await g.setSubWeight(db.get('submissions', t1.id), 0);
+      out.zero = row().perCat[catId];
+      await g.setSubWeight(db.get('submissions', t1.id), null); await g.setSubWeight(db.get('submissions', t2.id), null);
+      out.back = row().perCat[catId];
+      return out;
+    }""")
+    assert r["byMax"] == 60 and r["pts"] == {"got": 30, "max": 50} and r["subPts"] == 20   # default: Σ points / Σ max
+    assert r["equal"] == 75                                                               # equal weights: mean of %
+    assert r["zero"] == 50                                                                # weight 0 leaves T1 out
+    assert r["back"] == 60                                                                # empty: by max points again
+    shares = page.evaluate("""async () => { const g = await import('/js/grades.js');
+      return [g.weightForShare(75, 1, 1), g.weightForShare(20, 3, 1), g.weightForShare(100, 2, 1), g.weightForShare(40, 0, 0)]; }""")
+    assert shares == [3, 0.75, None, 1]
+    assert not errors
+    ctx.close()
+
+
+def test_summary_grades_points_and_weights(server, browser):
+    url, _ = server
+    ctx, page, errors = open_app(browser, url)
+    ids = page.evaluate("""async () => {
+      const db = await import('/js/db.js'); const g = await import('/js/grades.js');
+      const classId = await db.put('classes', { name: 'S', rows: 1, cols: 1 });
+      const [a] = await db.write([{ tbl: 'students', data: { classId, firstName: 'A', lastName: 'A', photo: null, seat: null } }]);
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      const catId = await db.put('categories', { courseId, name: 'Tests', weight: 1, position: 1 });
+      const t1 = db.get('submissions', await db.put('submissions', { courseId, categoryId: catId, name: 'T1', maxPoints: 10, date: '', position: 1 }));
+      await g.setScore(t1, a, 7);
+      return { courseId, catId, t1: t1.id };
+    }""")
+    page.goto(f"{url}/#/course/{ids['courseId']}/summary?tab=grades")
+    page.wait_for_selector(".grades-table")
+    # per column: the submission's chip goes % → pts while the rest stays %
+    page.click(".sub-head .mode-chip")
+    page.wait_for_selector(".sub-head .mode-chip.own:has-text('pts')")
+    body = page.inner_text(".grades-table tbody")
+    assert "7 / 10" in body and "70 %" not in body
+    assert page.inner_text(".grades-table thead .cat-total >> nth=-1").strip().startswith("Σ %")
+    page.wait_for_selector("text=1 column set apart")
+    # "Show" for all columns: the column's own choice gives way
+    page.select_option(".toolbar select", "both")
+    page.wait_for_selector(".grades-table .pts")
+    assert "7 / 10" in page.inner_text(".grades-table tbody")
+    assert page.locator(".mode-chip.own").count() == 0
+    # participation weight 1, Tests weight 1: 50 % each — set Tests to 75 % → weight 3
+    page.click(".cat-head:has-text('Tests') .share")
+    page.fill(f"[data-focus-key='share-c-{ids['catId']}']", "75")
+    page.press(f"[data-focus-key='share-c-{ids['catId']}']", "Enter")
+    page.wait_for_selector(".cat-head:has-text('Tests') .share:has-text('75 %')")
+    # the only submission: any share is 100 % of the category; empty goes back to by max points
+    page.click(".sub-head .share")
+    page.fill(f"[data-focus-key='share-s-{ids['t1']}']", "")
+    page.press(f"[data-focus-key='share-s-{ids['t1']}']", "Enter")
+    page.wait_for_timeout(200)
+    got = page.evaluate("""async (ids) => { const db = await import('/js/db.js');
+      return [db.get('categories', ids.catId).weight, db.get('submissions', ids.t1).weight ?? null]; }""", ids)
+    assert got == [3, None]
+    # Escape leaves it as it was
+    page.click(".cat-head:has-text('Tests') .share")
+    page.fill(f"[data-focus-key='share-c-{ids['catId']}']", "10")
+    page.press(f"[data-focus-key='share-c-{ids['catId']}']", "Escape")
+    page.wait_for_timeout(200)
+    assert page.evaluate("async (id) => (await import('/js/db.js')).get('categories', id).weight", ids["catId"]) == 3
+    assert not errors
+    ctx.close()
+
+
+def test_participation_counts_in_summary(server, browser):
+    url, _ = server
+    ctx, page, errors = open_app(browser, url)
+    cid = page.evaluate("""async () => {
+      const db = await import('/js/db.js');
+      const classId = await db.put('classes', { name: 'P', rows: 1, cols: 2 });
+      const [a, b] = await db.write([{ tbl: 'students', data: { classId, firstName: 'A', lastName: 'A', photo: null, seat: null } },
+                                     { tbl: 'students', data: { classId, firstName: 'B', lastName: 'B', photo: null, seat: null } }]);
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      const at = Date.now();
+      await db.write([
+        { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'plus', at } },
+        { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-08', kind: 'plus', at: at + 1 } },
+        { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-08', kind: 'star', at: at + 2 } },
+        { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-09', kind: 'minus', at: at + 3 } },
+        { tbl: 'absences', data: { courseId, studentId: b, date: '2026-09-07' } },
+        { tbl: 'absences', data: { courseId, studentId: b, date: '2026-09-10' } },
+      ]);
+      return courseId; }""")
+    page.goto(f"{url}/#/course/{cid}/summary?tab=grades")
+    page.wait_for_selector(".grades-table")
+    chip = page.locator(".grades-table thead .cat-total .mode-chip").first
+    for _ in range(3):   # % → pts → pts + % → counts
+        chip.click()
+        chip = page.locator(".grades-table thead .cat-total .mode-chip").first
+    page.wait_for_selector(".grades-table td.counts")
+    assert "4 days recorded" in page.inner_text(".grades-table thead")
+    cells = [c.inner_text().replace(" ", "") for c in page.locator(".grades-table tbody td.counts").all()]
+    sym = page.evaluate("async () => (await import('/js/model.js')).symbols()")
+    assert cells[0] == f"{sym['plus']}2{sym['star']}1{sym['minus']}1A0"
+    assert cells[1] == f"{sym['plus']}0{sym['star']}0{sym['minus']}0A2"
+    chip.click()   # and round again to %
+    page.wait_for_selector(".grades-table td.counts", state="detached")
     assert not errors
     ctx.close()
 

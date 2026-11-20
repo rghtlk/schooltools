@@ -320,7 +320,8 @@ A course's **Grades** tab holds everything beyond participation:
   *Participation* is a category too, with its own weight: its percentage is
   the share of positive marks, (● + ★) / (● + ★ + ✕), over the whole course.
 * **Submissions** per category: a name, the **maximum points**, an optional
-  date. Open one to enter **points** per student — type, Enter, next student.
+  date, and optionally a **weight** within the category (empty: weighted by
+  its max points). Open one to enter **points** per student — type, Enter, next student.
   Empty means *not graded* (it does not count); enter 0 for zero points. More
   than the maximum is kept as bonus points.
 * **Grade scale**: the lowest final percentage for 1, 2, 3 and 4 (default
@@ -331,7 +332,7 @@ How it adds up, per student:
 | | |
 |---|---|
 | submission % | 100 · points / max points |
-| category % | Σ points / Σ max points over the submissions graded — a 50-point exam counts more than a 10-point quiz |
+| category % | Σ weight · submission % / Σ weight over the submissions graded; without weights set this is Σ points / Σ max points — a 50-point exam counts more than a 10-point quiz |
 | final % | Σ weight · category % / Σ weight, over the categories the student has results in |
 | grade | from the scale |
 
@@ -340,8 +341,13 @@ file, check the surname and first-name columns (recognised automatically:
 *Nachname*, *Vorname*, *Surname*, *First name*, …), pick the **points column**
 (only columns with points are offered — not IDs or timestamps), and the
 target: an existing submission, or a new one (category, name — taken from the
-column — and max points, which the file does not contain). Separators `,` `;`
+column — and max points). Separators `,` `;`
 or tab and decimal `9.5` or `9,5` are recognised; `-` or empty means not graded.
+Lines above the header are skipped (Moodle's attendance export starts with
+*Kurs* and *Gruppe* lines): the header is the first line with a surname and a
+first-name column. Points given with their maximum — `12,5 / 14`, or per date
+in the attendance export `G (5,5/7)` — are read as the points, and when the
+column has the same maximum throughout, it is filled in as max points.
 
 The names are matched to the class — tolerant of accents and spelling
 (ä / ae / a, ß / ss, hyphens), extra first names, small typos and swapped
@@ -352,8 +358,21 @@ every match; those that are not exactly the same name are highlighted to
 check. Importing into a submission that already has points asks first.
 
 **Summary → Grades** shows it all in one table: per category each submission's
-% and the category's %, then the final % and the grade — and *Export grades
-(CSV)*.
+result and the category's, then the final % and the grade — and *Export grades
+(CSV)*. *Show* switches between **percent**, **points** (points / max points;
+per category Σ points / Σ max points, for participation positive marks / all
+marks) and **both** for all columns. The small chip under each column head
+(`%` / `pts` / `pts + %`) switches that one column on its own — the
+participation column has a fourth view, `● ★ ✕ A`: each student's number of
+●, ★ and ✕ marks and days absent, with the number of days anything was
+recorded in its head; changing *Show*
+(or *reset* next to it) brings every column back in line. Both are remembered
+per device, and the CSV export follows what is shown.
+The **shares** in the table head — a category's share of the final grade, a
+submission's share within its category — can be clicked and a new percentage
+typed (Enter or click away to keep, Escape to cancel). That item's weight is
+set so it gets exactly this share; the other weights stay. A submission's
+share left empty goes back to *by max points*; 0 % leaves it out.
 
 ## Planning
 

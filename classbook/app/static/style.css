@@ -474,7 +474,17 @@ button.ghost, .button.ghost { background: transparent; }
 .missing { color: var(--minus); font-weight: 600; }
 .grades-table th, .grades-table td { white-space: nowrap; }
 .grades-table .cat-head { text-align: center; border-left: 2px solid var(--line); color: var(--ink); }
-.grades-table .sub-head { max-width: 9rem; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.grades-table .sub-head { max-width: 9rem; font-weight: 500; vertical-align: top; }
+.grades-table .sub-head .sub-name { overflow: hidden; text-overflow: ellipsis; }
+.grades-table .share { all: unset; cursor: pointer; color: var(--ink2); font-size: .85rem; font-weight: 400; padding: 0 .2rem; border-radius: 4px; border-bottom: 1px dashed currentColor; }
+.grades-table .share:hover, .grades-table .share:focus-visible { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.grades-table .share-edit { font-size: .85rem; font-weight: 400; white-space: nowrap; }
+.grades-table .share-input { width: 5rem; padding: .1rem .3rem; font-size: .85rem; text-align: right; }
+.grades-table .pct { margin-left: .15rem; }
+.grades-table .counts span + span { margin-left: .45rem; }
+.grades-table .mode-chip { all: unset; cursor: pointer; margin-top: .2rem; padding: 0 .35rem; border: 1px solid var(--line); border-radius: 999px; font-size: .72rem; font-weight: 500; color: var(--ink2); line-height: 1.4; }
+.grades-table .mode-chip:hover, .grades-table .mode-chip:focus-visible { color: var(--accent); border-color: var(--accent); }
+.grades-table .mode-chip.own { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .grades-table .cat-total { font-weight: 700; border-right: 2px solid var(--line); }
 .grades-table .final { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .grades-table .grade { font-weight: 700; }
