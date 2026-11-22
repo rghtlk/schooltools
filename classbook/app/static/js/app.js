@@ -1270,8 +1270,9 @@ function drawSetup(card) {
     h('ol', { class: 'steps' },
       h('li', 'Settings → ', h('strong', 'Security & privacy'), ' → More security settings → ', h('strong', 'Encryption & credentials'), ' → ',
         h('strong', 'Install a certificate'), ' → ', h('strong', 'CA certificate'), ' → “Install anyway” → choose ', h('code', 'classbook-ca.crt'), ' in Downloads.',
+        h('br'), h('strong', 'It must be “CA certificate”'), ' — not “VPN & app user certificate” or “Wi-Fi certificate”: those take the file too, but Chrome then shows “Not secure” and offers only “Create shortcut” instead of “Install app”.',
         h('br'), h('span', { class: 'muted' }, 'The menu names differ a little between makers (Samsung: Security and privacy → Other security settings → Install from device storage). Searching Settings for “CA certificate” finds it.')),
-      h('li', 'Check: Encryption & credentials → ', h('strong', 'Trusted credentials'), ' → tab ', h('strong', 'User'), ': “classbook local CA” is listed. Tap it: the SHA-256 fingerprint must be the one shown below.')),
+      h('li', 'Check: Encryption & credentials → ', h('strong', 'Trusted credentials'), ' → tab ', h('strong', 'User'), ': “classbook local CA” is listed. Tap it: the SHA-256 fingerprint must be the one shown below. Listed under “User credentials” instead? Then it went in as the wrong type — remove it there and install it again as a CA certificate.')),
     h('p', { class: 'muted' }, 'Without this step the page still opens, but Chrome will not keep it for offline use.'),
   ];
 

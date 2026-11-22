@@ -35,6 +35,14 @@ third party.
 ./start.sh              # opens http://127.0.0.1:8000 on the computer
 ```
 
+**On a Mac, without typing:** double-click **`start.command`** in Finder. It
+opens a Terminal window that runs `start.sh` — leave that window open while
+you use Classbook; closing it (or Ctrl+C in it) stops the server. If the file
+came from a download or a ZIP and macOS refuses to open it, right-click it →
+*Open* → *Open* once; if it opens in a text editor instead, run
+`chmod +x start.command` once. To have it in the Dock, drag `start.command`
+to the right-hand side of the Dock (next to the Trash).
+
 On a fresh computer, `start.sh` checks what is missing and asks before installing
 anything — first **pixi** (the tool that installs Python and the packages into
 this folder, nothing system-wide; https://pixi.sh), then the **environment**
@@ -150,8 +158,14 @@ screen lock — Android asks for one before it installs a certificate.
    certificate: Settings → Security & privacy → More security settings →
    **Encryption & credentials → Install a certificate → CA certificate** →
    Install anyway → choose the file. (Names vary by maker; searching Settings
-   for "CA certificate" finds it.) Check under *Trusted credentials → User*
-   that *classbook local CA* is listed, with the fingerprint shown on the computer.
+   for "CA certificate" finds it.) **It must be *CA certificate*** — not
+   *VPN & app user certificate* or *Wi-Fi certificate*: those accept the
+   same file without complaint, but Chrome then does not trust the site — it
+   shows *Not secure* and only offers *Create shortcut* instead of *Install
+   app*. Check under *Trusted credentials → User* (not *User credentials*)
+   that *classbook local CA* is listed, with the fingerprint shown on the computer;
+   if it is under *User credentials* instead, remove it there and install it
+   again as a CA certificate.
 4. **Install the app:** open `https://<mac-ip>:8443` in Chrome → menu ⋮ →
    **Install app** (or "Add to Home screen"). On the phone's own Settings page
    Classbook also offers an *Install Classbook* button when Chrome allows it.
@@ -519,6 +533,7 @@ what it found before changing anything, and the result syncs as usual.
 
 ```
 start.sh              start the server (and open the browser) — macOS / Linux
+start.command         the same, by double-click in the Mac's Finder
 start.ps1, start.bat  the same for Windows (double-click start.bat)
 app/serve.py          two listeners: 127.0.0.1:8000 (this computer), 0.0.0.0:8443 (phone, HTTPS)
 app/main.py           FastAPI: pairing, /api/sync, /api/export, the static app
