@@ -470,7 +470,7 @@ def test_overview_export_is_raw_data(server, browser):
       const at = Date.now();
       await db.write([
         { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'plus', at } },
-        { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'plus', at: at + 1 } },
+        { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'plus', text: 'good answer', at: at + 1 } },
         { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'minus', text: 'no homework', at: at + 2 } },
         { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'comment', text: 'asked; good', at: at + 5 } },
         { tbl: 'entries', data: { courseId, studentId: a, date: '2026-09-07', kind: 'comment', text: '=later', at: at + 6 } },
@@ -492,11 +492,11 @@ def test_overview_export_is_raw_data(server, browser):
     dates = ["2026-09-07", "2026-09-09", "2026-09-14"]                     # Mondays planned + the marked Wednesday
     assert head == ["Surname", "First name"] + [f"{d} {x}" for d in dates for x in s + ["Absent", "Reasons", "Comments"]] + ["Tests: T1 (2026-09-14) [max 10]"]
     assert [r[:2] for r in body] == [["Musterfrau", "Erika"], ["Mustermann", "Max"]]   # dropped out: not listed
-    assert body[0][2:] == [2, 0, 1, "", "no homework", "asked; good | =later", 0, 0, 0, "", "", "", "", "", "", "", "", "", "7,5"]
+    assert body[0][2:] == [2, 0, 1, "", "Plus: good answer | no homework", "asked; good | =later", 0, 0, 0, "", "", "", "", "", "", "", "", "", "7,5"]
     assert body[1][2:] == [0, 0, 0, 1, "", "", 0, 1, 0, "", "", "", "", "", "", "", "", "", "absent"]   # planned, nothing yet: empty
     # By default: no Star and no Absent columns, everything else.
     assert rows["defaults"][0] == ["Surname", "First name"] + [f"{d} {x}" for d in dates for x in ("Plus", "Minus", "Reasons", "Comments")] + [head[-1]]
-    assert rows["defaults"][1][2:] == [2, 1, "no homework", "asked; good | =later", 0, 0, "", "", "", "", "", "", "7,5"]
+    assert rows["defaults"][1][2:] == [2, 1, "Plus: good answer | no homework", "asked; good | =later", 0, 0, "", "", "", "", "", "", "7,5"]
     # Only absences of recorded days, no grades.
     assert rows["chosen"][0] == ["Surname", "First name", "2026-09-07 Absent", "2026-09-09 Absent"]
     assert rows["chosen"][2][2:] == [1, ""]
@@ -512,5 +512,54 @@ def test_overview_export_is_raw_data(server, browser):
     text = open(dl.value.path(), encoding="utf-8-sig").read()
     assert text.splitlines()[0] == ";".join(rows["defaults"][0][:-1])
     assert page.get_by_role("dialog").count() == 0
+    assert not errors
+    ctx.close()
+
+
+def test_reason_panel_for_every_mark(server, browser):
+    url, _ = server
+    ctx, page, errors = open_app(browser, url)
+    ids = page.evaluate("""async () => {
+      const db = await import('/js/db.js');
+      const classId = await db.put('classes', { name: 'Why', rows: 1, cols: 1 });
+      const [a] = await db.write([{ tbl: 'students', data: { classId, firstName: 'Erika', lastName: 'Muster', photo: null, seat: null } }]);
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      return { a, courseId }; }""")
+    entries = lambda kind: page.evaluate(
+        "async ([c, k]) => { const m = await import('/js/model.js'); return m.entries(c).filter((e) => e.kind === k).map((e) => e.text || ''); }",
+        [ids["courseId"], kind])
+    page.goto(f"{url}/#/course/{ids['courseId']}")
+    tile = page.locator("button.seat.mark")
+    # A plus opens the panel with the plus presets; a chip saves the reason.
+    page.click(".modes button[title='Plus']")
+    tile.click()
+    panel = page.get_by_role("dialog", name="Reason for the plus")
+    panel.get_by_role("button", name="Good answer").click()
+    page.wait_for_function(f"(async () => (await import('/js/model.js')).entries('{ids['courseId']}').some((e) => e.text === 'Good answer'))()")
+    assert entries("plus") == ["Good answer"]
+    # A star: its own presets, and Undo in the panel takes it back.
+    page.click(".modes button[title='Super-plus']")
+    tile.click()
+    panel = page.get_by_role("dialog", name="Reason for the super-plus")
+    panel.get_by_role("button", name="Presented at the board").wait_for()   # its own presets
+    panel.get_by_role("button", name="Undo").click()
+    page.wait_for_selector(".reason-panel", state="detached")
+    assert entries("star") == []
+    # Switched off for the plus (Settings): a plus is given with a toast only.
+    page.evaluate("async () => (await import('/js/model.js')).setAsksReason('plus', false)")
+    page.click(".modes button[title='Plus']")
+    tile.click()
+    page.wait_for_function(f"(async () => (await import('/js/model.js')).entries('{ids['courseId']}').filter((e) => e.kind === 'plus').length === 2)()")
+    assert page.locator(".reason-panel").count() == 0
+    # The minus still asks — the old preset list carries on.
+    page.click(".modes button[title='Minus']")
+    tile.click()
+    page.get_by_role("dialog", name="Reason for the minus").get_by_role("button", name="Phone").click()
+    page.wait_for_selector(".reason-panel", state="detached")
+    assert entries("minus") == ["Phone"]
+    # Settings: one list per kind, edited on its own.
+    page.evaluate("async () => (await import('/js/model.js')).setReasons('star', ['Bonus'])")
+    lists = page.evaluate("async () => { const m = await import('/js/model.js'); return m.MARK_KINDS.map((k) => m.reasonsFor(k)[0]); }")
+    assert lists == ["Good answer", "Bonus", "No homework"]
     assert not errors
     ctx.close()

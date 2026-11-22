@@ -232,7 +232,7 @@ The mode bar decides what a tap does:
 | mode | a tap on a student |
 |---|---|
 | Details | opens their card: big `+` / `★` / `−`, *absent*, a comment, and today's entries (✕ removes one) |
-| `+` / `★` / `−` | gives a `+` / `★` / `−` at once — tap again for another; *Undo* in the toast |
+| `+` / `★` / `−` | gives a `+` / `★` / `−` at once — tap again for another; *Undo* in the reason panel (or the toast) |
 | Absent | toggles absent / present |
 
 **Size** (bottom of the marking screen, or ⚙ Settings; per device) makes the
@@ -264,15 +264,18 @@ The choice syncs to every device. Only the look changes: marks are stored by
 meaning (plus, super-plus, minus), so existing marks, the colours and *Net* stay
 as they were. The CSV exports keep the words *Plus*, *Star*, *Minus*.
 
-**Reasons for a minus.** Whenever you give a ✕, a small panel offers your
-preset reasons as one-tap buttons, plus a field for one of your own (Enter
-saves). It never blocks: the minus is saved already — ignore the panel and
-keep marking, and the next minus takes it over; *Undo* takes the minus back.
-The reason is kept as the entry's text: in the student's card (where *Reason*
-adds or changes it later), in the summary's history and *By date* tooltips,
-and in the CSV export. The presets are edited under ⚙ Settings → *Reasons for
-a minus* (add, rename, reorder, remove, back to the defaults) and shared by
-all devices.
+**Reasons for a mark.** Whenever you give a ●, ★ or ✕, a small panel offers
+the preset reasons for that kind of mark as one-tap buttons, plus a field for
+one of your own (Enter saves). It never blocks: the mark is saved already —
+ignore the panel and keep marking, and the next mark takes it over; *Undo*
+takes the mark back. The reason is kept as the entry's text: in the student's
+card (where *Reason* adds or changes it later), in the summary's history and
+*By date* tooltips, and in the CSV export. The presets are edited under ⚙
+Settings → *Reasons for the marks* — one list each for ●, ★ and ✕ (add,
+rename, reorder, remove, back to the defaults) — and shared by all devices.
+There, *Offer a reason after each …* switches the panel off for one kind
+(say, for quick ●s): that mark is then given with just a toast and its *Undo*,
+and a reason can still be added in the student's card.
 
 A **★** is a super-plus: it has its own count on the tile, its own column in
 the summary and the CSV, and it counts like a `+` in the tile colours and in
@@ -319,7 +322,8 @@ and UTF-8, which Excel in a German locale opens directly.
 data of the whole course, one row per student, without any calculation. A short
 dialog asks what goes in; ticked by default is everything except *Star* and
 *Absent*. Per date the chosen columns of *Plus*, *Star*, *Minus* (number of
-marks), *Absent* (`1`), *Reasons* (the texts given for the − marks) and
+marks), *Absent* (`1`), *Reasons* (the texts given for the marks — a −'s as it is,
+a +'s or ★'s as `Plus: …` / `Star: …`) and
 *Comments* (several of one day joined by ` | `), for every day with something recorded — and, if the course has a school
 year and a timetable, for every day a lesson was or is planned, left empty
 until something is recorded (can be switched off). Then one column per chosen submission

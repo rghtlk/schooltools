@@ -10,7 +10,7 @@
 // On the Mac (localhost), the server is right there: network first, so a
 // change shows up on the next reload.
 
-const CACHE = 'classbook-v7';
+const CACHE = 'classbook-v8';
 const SHELL = [
   '/', '/style.css', '/manifest.webmanifest',
   '/js/app.js', '/js/db.js', '/js/model.js', '/js/ui.js', '/js/plan.js', '/js/planviews.js', '/js/grades.js',

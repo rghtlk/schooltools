@@ -496,19 +496,28 @@ button.ghost, .button.ghost { background: transparent; }
 .import-warning p { margin: .35rem 0 0; }
 .match-table tr.unsure td { background: var(--away-bg); }
 
-/* --- the reason panel (after a minus) --------------------------------------- */
+/* --- the reason panel (after a mark) ---------------------------------------- */
 #reason .reason-panel {
   position: fixed; z-index: 40; left: 0; right: 0; bottom: calc(12px + env(safe-area-inset-bottom)); margin: 0 auto; width: min(560px, calc(100% - 24px));
   background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: .7rem .8rem; box-shadow: 0 8px 30px rgba(0, 0, 0, .25);
   display: flex; flex-direction: column; gap: .5rem;
 }
 .reason-head { display: flex; align-items: center; gap: .35rem; font-size: .95rem; }
-.reason-head .minus { font-size: 1.1rem; }
+.reason-head strong { font-size: 1.1rem; }
+.reason-head .plus { color: var(--plus); }
+.reason-head .star { color: var(--star); }
+.reason-head .minus { color: var(--minus); }
 .reason-panel .chips { margin: 0; }
 .reason-panel .chip { border: 1px solid var(--line); min-height: 36px; cursor: pointer; }
 .reason-panel .chip.active { background: var(--minus-bg); color: var(--minus); border-color: var(--minus); }
+.reason-panel.plus .chip.active { background: var(--plus-bg); color: var(--plus); border-color: var(--plus); }
+.reason-panel.star .chip.active { background: var(--star-bg); color: var(--star); border-color: var(--star); }
 .reason-panel .inline-form { margin: 0; }
 .reason-list input { min-width: 0; }
+.reason-section + .reason-section { border-top: 1px solid var(--line); margin-top: .9rem; padding-top: .3rem; }
+.reason-section h3 .plus { color: var(--plus); }
+.reason-section h3 .star { color: var(--star); }
+.reason-section h3 .minus { color: var(--minus); }
 
 /* --- phone setup: iPhone / Android -------------------------------------------- */
 .platforms { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: .2rem 0 .6rem; }

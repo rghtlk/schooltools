@@ -750,7 +750,8 @@ function importCard(course, cats) {
 //     school year and a timetable, and `planned` is on — every date a lesson
 //     was or is planned; per date one column per chosen kind (Plus, Star,
 //     Minus: the number of marks), Absent (1), Reasons (the texts given for
-//     the minus marks) and Comments — several of one day joined by " | ",
+//     the marks — a minus's as it is, a plus's or star's as "Plus: …" /
+//     "Star: …") and Comments — several of one day joined by " | ",
 //     in the order they were written. A planned date
 //     without anything recorded stays empty, so it can be told apart from a
 //     day with zero marks;
@@ -783,7 +784,7 @@ export function overviewRows(course, opts = {}) {
     if (!['plus', 'star', 'minus'].includes(e.kind)) continue;
     const k = `${e.studentId}|${e.date}|${e.kind}`;
     count.set(k, (count.get(k) || 0) + 1);
-    if (e.kind === 'minus' && text) addText(`${e.studentId}|${e.date}|reasons`, text);
+    if (text) addText(`${e.studentId}|${e.date}|reasons`, e.kind === 'minus' ? text : `${e.kind === 'plus' ? 'Plus' : 'Star'}: ${text}`);
   }
   for (const a of m.absences(course.id)) count.set(`${a.studentId}|${a.date}|absent`, 1);
   const chosen = o.submissions ? new Set(o.submissions) : null;
@@ -828,7 +829,7 @@ function openOverviewDialog(course) {
   };
   const sym = m.symbols();
   const marks = Object.fromEntries(MARK_COLUMNS.map(([k, label]) => [k, box(OVERVIEW_DEFAULTS[k],
-    k === 'reasons' ? `Reasons for ${sym.minus}` : sym[k] ? `${label} ${sym[k]}` : label)]));
+    k === 'reasons' ? `Reasons (${sym.plus} ${sym.star} ${sym.minus})` : sym[k] ? `${label} ${sym[k]}` : label)]));
   const [plannedInput, plannedLabel] = box(OVERVIEW_DEFAULTS.planned, 'Also planned lesson days without records (empty columns)');
   const subBoxes = groups.flatMap(({ cat, subs }) => subs.map((sub) => ({ sub, cat, b: box(true, `${sub.name}${sub.date ? ` · ${m.formatDate(sub.date, { day: 'numeric', month: 'numeric' })}` : ''}`) })));
   const setAll = (on) => subBoxes.forEach(({ b }) => { b[0].checked = on; });
@@ -856,7 +857,7 @@ function openOverviewDialog(course) {
       h('div', { class: 'sheet-head' },
         h('strong', { class: 'grow' }, 'Export overview (CSV)'),
         h('button', { class: 'icon close', onclick: close, 'aria-label': 'Close' }, '✕')),
-      h('p', { class: 'muted small' }, 'One row per student, raw data only. Per date: the number of marks of each chosen kind; reasons (for −) and comments as text.'),
+      h('p', { class: 'muted small' }, 'One row per student, raw data only. Per date: the number of marks of each chosen kind; reasons and comments as text.'),
       h('h3', 'Marks per date'),
       h('div', { class: 'export-options' }, MARK_COLUMNS.filter(([k]) => !TEXT_COLUMNS.has(k)).map(([k]) => marks[k][1])),
       h('div', { class: 'export-options' }, h('span', { class: 'muted small' }, 'Texts:'), marks.reasons[1], marks.comments[1]),

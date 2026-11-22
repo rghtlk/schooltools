@@ -485,12 +485,14 @@ function courseScreen(course, date) {
 
   const tap = async (s) => {
     const name = s.firstName || m.fullName(s);
-    if (mode === 'minus') {
-      openReason(await m.addEntry(course.id, s.id, date, 'minus'), { undo: true });
-    } else if (mode === 'plus' || mode === 'star') {
-      closeReason();
+    if (m.MARK_KINDS.includes(mode)) {
       const id = await m.addEntry(course.id, s.id, date, mode);
-      toast(`${symbolOf(mode)} for ${name}`, { label: 'Undo', run: () => db.remove('entries', id) });
+      // The reason panel has its own Undo; without it, the toast offers one.
+      if (m.asksReason(mode)) openReason(id, { undo: true });
+      else {
+        closeReason();
+        toast(`${symbolOf(mode)} for ${name}`, { label: 'Undo', run: () => db.remove('entries', id) });
+      }
     } else if (mode === 'absent') {
       const on = !absent.has(s.id);
       await m.setAbsent(course.id, s.id, date, on);
@@ -675,9 +677,10 @@ function renderSheet() {
         h('div', { class: 'muted' }, m.formatDate(date)),
         h('button', { class: 'icon close', onclick: close, 'aria-label': 'Close' }, '✕')),
       h('div', { class: 'big-buttons' },
-        h('button', { class: 'big plus', title: 'A plus', onclick: () => m.addEntry(courseId, s.id, date, 'plus') }, symbolOf('plus')),
-        h('button', { class: 'big star', title: 'A super-plus', onclick: () => m.addEntry(courseId, s.id, date, 'star') }, symbolOf('star')),
-        h('button', { class: 'big minus', title: 'A minus', onclick: async () => openReason(await m.addEntry(courseId, s.id, date, 'minus')) }, symbolOf('minus'))),
+        [['plus', 'A plus'], ['star', 'A super-plus'], ['minus', 'A minus']].map(([kind, title]) => h('button', {
+          class: `big ${kind}`, title,
+          onclick: async () => { const id = await m.addEntry(courseId, s.id, date, kind); if (m.asksReason(kind)) openReason(id); },
+        }, symbolOf(kind)))),
       h('label', { class: 'switch absent-switch' },
         h('input', { type: 'checkbox', checked: away, onchange: (e) => m.setAbsent(courseId, s.id, date, e.target.checked) }),
         h('span', 'Absent in this lesson')),
@@ -687,7 +690,7 @@ function renderSheet() {
         h('span', { class: 'kind' }, symbolOf(e.kind)),
         h('span', { class: 'grow' }, e.text || (e.kind === 'minus' ? h('span', { class: 'muted' }, 'no reason') : '')),
         h('span', { class: 'muted' }, new Date(e.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
-        e.kind === 'minus' ? h('button', { class: 'mini ghost', title: 'Give or change the reason', onclick: () => openReason(e.id) }, 'Reason') : null,
+        m.MARK_KINDS.includes(e.kind) ? h('button', { class: 'mini ghost', title: 'Give or change the reason', onclick: () => openReason(e.id) }, 'Reason') : null,
         h('button', { class: 'mini ghost', title: 'Remove this entry', onclick: () => db.remove('entries', e.id) }, 'Remove'))))
         : h('p', { class: 'muted' }, 'Nothing yet for this day.'),
       h('p', { class: 'muted total' },
@@ -900,15 +903,17 @@ function summaryScreen(course, q) {
 
   const dayCell = (d) => {
     if (!d) return '';
-    const plus = d.entries.filter((e) => e.kind === 'plus').length;
-    const star = d.entries.filter((e) => e.kind === 'star').length;
-    const minus = d.entries.filter((e) => e.kind === 'minus').length;
     const notes = d.entries.filter((e) => e.kind === 'comment');
+    const mark = (kind) => {
+      const list = d.entries.filter((e) => e.kind === kind);
+      if (!list.length) return null;
+      // The reasons as a tooltip; a minus without one says so, a plus need not.
+      const texts = list.map((e) => e.text || (kind === 'minus' ? 'no reason' : '')).filter(Boolean);
+      return h('span', { class: kind, title: texts.join('\n') || undefined }, `${symbolOf(kind)}${list.length > 1 ? list.length : ''}`);
+    };
     return [
       d.absent && h('span', { class: 'away' }, 'A'),
-      plus ? h('span', { class: 'plus' }, `${symbolOf('plus')}${plus > 1 ? plus : ''}`) : null,
-      star ? h('span', { class: 'star' }, `${symbolOf('star')}${star > 1 ? star : ''}`) : null,
-      minus ? h('span', { class: 'minus', title: d.entries.filter((e) => e.kind === 'minus').map((e) => e.text || 'no reason').join('\n') }, `${symbolOf('minus')}${minus > 1 ? minus : ''}`) : null,
+      m.MARK_KINDS.map(mark),
       notes.length ? h('span', { class: 'note', title: notes.map((n) => n.text).join('\n') }, '✎') : null,
     ];
   };
@@ -1074,43 +1079,55 @@ function showUpdate() {
     h('button', { class: 'icon', 'aria-label': 'Later', title: 'Later', onclick: () => root.replaceChildren() }, '✕')));
 }
 
-// The preset reasons for a minus — shared by all devices.
+// The preset reasons for each kind of mark — shared by all devices.
+const KIND_NAMES = { plus: 'plus', star: 'super-plus', minus: 'minus' };
 function reasonsCard() {
-  const reasons = m.minusReasons();
-  const set = (list) => m.setMinusReasons(list);
-  const add = h('input', { placeholder: 'e.g. Forgot the exercise book', dataset: { focusKey: 'reason-new' } });
+  const sym = m.symbols();
+  const section = (kind) => {
+    const reasons = m.reasonsFor(kind);
+    const set = (list) => m.setReasons(kind, list);
+    const ask = m.asksReason(kind);
+    const add = h('input', { placeholder: { plus: 'e.g. Good question', star: 'e.g. Solved the bonus task', minus: 'e.g. Forgot the exercise book' }[kind], dataset: { focusKey: `reason-${kind}-new` } });
+    return h('div', { class: 'reason-section' },
+      h('h3', h('span', { class: kind }, sym[kind]), ` ${KIND_NAMES[kind][0].toUpperCase()}${KIND_NAMES[kind].slice(1)}`),
+      h('label', { class: 'switch' },
+        h('input', { type: 'checkbox', checked: ask, onchange: (e) => m.setAsksReason(kind, e.target.checked) }),
+        h('span', `Offer a reason after each ${sym[kind]}`)),
+      !ask ? h('p', { class: 'muted small' }, `Off: a ${sym[kind]} is given with just a toast. A reason can still be added in the student's card (Details → Reason).`) : null,
+      reasons.length ? h('ul', { class: 'list compact reason-list' }, reasons.map((r, i) => h('li',
+        h('input', {
+          class: 'grow', value: r, 'aria-label': 'Reason', dataset: { focusKey: `reason-${kind}-${i}` },
+          onchange: (e) => { const v = e.target.value.trim(); const next = m.reasonsFor(kind); if (v) next[i] = v; else next.splice(i, 1); set(next); },
+        }),
+        // Each button reads the list as it is when clicked: an edit saved a moment ago is kept.
+        h('button', { class: 'mini ghost', title: 'Up', disabled: i === 0, onclick: () => { const next = m.reasonsFor(kind); [next[i - 1], next[i]] = [next[i], next[i - 1]]; set(next); } }, '↑'),
+        h('button', { class: 'mini ghost', title: 'Down', disabled: i === reasons.length - 1, onclick: () => { const next = m.reasonsFor(kind); [next[i + 1], next[i]] = [next[i], next[i + 1]]; set(next); } }, '↓'),
+        h('button', { class: 'mini danger', title: 'Remove', onclick: () => set(m.reasonsFor(kind).filter((_, j) => j !== i)) }, '✕')))) : h('p', { class: 'muted' }, 'No presets — a reason can still be typed each time.'),
+      h('form', {
+        class: 'inline-form',
+        onsubmit: (e) => {
+          e.preventDefault();
+          const v = add.value.trim();
+          if (!v) return;
+          const now = m.reasonsFor(kind);
+          if (now.includes(v)) return toast('That reason is already in the list.');
+          set([...now, v]);
+          add.value = '';
+        },
+      }, add, h('button', { class: 'primary' }, 'Add')),
+      h('button', { class: 'mini ghost', onclick: () => set(m.DEFAULT_REASONS[kind]) }, 'Back to the defaults'));
+  };
   return h('div', { class: 'card' },
-    h('h2', `Reasons for a ${m.symbols().minus} (minus)`),
-    h('p', { class: 'muted' }, 'Offered as one-tap choices whenever you give a minus — a reason of your own can always be typed instead. The list is shared by all your devices.'),
-    reasons.length ? h('ul', { class: 'list compact reason-list' }, reasons.map((r, i) => h('li',
-      h('input', {
-        class: 'grow', value: r, 'aria-label': 'Reason', dataset: { focusKey: `reason-${i}` },
-        onchange: (e) => { const v = e.target.value.trim(); const next = m.minusReasons(); if (v) next[i] = v; else next.splice(i, 1); set(next); },
-      }),
-      // Each button reads the list as it is when clicked: an edit saved a moment ago is kept.
-      h('button', { class: 'mini ghost', title: 'Up', disabled: i === 0, onclick: () => { const next = m.minusReasons(); [next[i - 1], next[i]] = [next[i], next[i - 1]]; set(next); } }, '↑'),
-      h('button', { class: 'mini ghost', title: 'Down', disabled: i === reasons.length - 1, onclick: () => { const next = m.minusReasons(); [next[i + 1], next[i]] = [next[i], next[i + 1]]; set(next); } }, '↓'),
-      h('button', { class: 'mini danger', title: 'Remove', onclick: () => set(m.minusReasons().filter((_, j) => j !== i)) }, '✕')))) : h('p', { class: 'muted' }, 'No presets — a reason can still be typed each time.'),
-    h('form', {
-      class: 'inline-form',
-      onsubmit: (e) => {
-        e.preventDefault();
-        const v = add.value.trim();
-        if (!v) return;
-        const now = m.minusReasons();
-        if (now.includes(v)) return toast('That reason is already in the list.');
-        set([...now, v]);
-        add.value = '';
-      },
-    }, add, h('button', { class: 'primary' }, 'Add')),
-    h('button', { class: 'mini ghost', onclick: () => set(m.DEFAULT_MINUS_REASONS) }, 'Back to the defaults'));
+    h('h2', 'Reasons for the marks'),
+    h('p', { class: 'muted' }, 'Offered as one-tap choices whenever you give a mark — a reason of your own can always be typed instead, and the panel never has to be answered. The lists are shared by all your devices.'),
+    m.MARK_KINDS.map(section));
 }
 
 // --- the reason panel ----------------------------------------------------------
 //
-// After a minus: the preset reasons as one-tap buttons, and a field for one of
-// one's own. It never blocks — the minus is saved already; marking simply
-// goes on, and the next minus takes the panel over.
+// After a mark: the preset reasons for its kind as one-tap buttons, and a
+// field for one of one's own. It never blocks — the mark is saved already;
+// marking simply goes on, and the next mark takes the panel over.
 
 const reasonRoot = document.getElementById('reason');
 let reasonTimer = null;
@@ -1124,6 +1141,8 @@ function openReason(entryId, { undo = false } = {}) {
   const e = db.get('entries', entryId);
   if (!e) return closeReason();
   const s = db.get('students', e.studentId);
+  const presets = m.reasonsFor(e.kind);
+  const what = KIND_NAMES[e.kind] || 'mark';
   const save = async (text) => {
     const cur = db.get('entries', entryId);
     if (cur) await db.patch('entries', entryId, { text: text.trim() });
@@ -1131,20 +1150,20 @@ function openReason(entryId, { undo = false } = {}) {
     if (text.trim()) toast(`Reason saved: ${text.trim()}`);
   };
   const own = h('input', {
-    placeholder: 'Another reason…', value: e.text && !m.minusReasons().includes(e.text) ? e.text : '',
+    placeholder: 'Another reason…', value: e.text && !presets.includes(e.text) ? e.text : '',
     autocomplete: 'off', enterkeyhint: 'done',
     onkeydown: (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); save(own.value); } if (ev.key === 'Escape') closeReason(); },
   });
   clearTimeout(reasonTimer);
-  reasonRoot.replaceChildren(h('div', { class: 'reason-panel', role: 'dialog', 'aria-label': 'Reason for the minus' },
+  reasonRoot.replaceChildren(h('div', { class: `reason-panel ${e.kind}`, role: 'dialog', 'aria-label': `Reason for the ${what}` },
     h('div', { class: 'reason-head' },
-      h('strong', { class: 'minus' }, symbolOf('minus')), ` for ${s ? (s.firstName || m.fullName(s)) : 'a student'} — why?`,
+      h('strong', { class: e.kind }, symbolOf(e.kind)), ` for ${s ? (s.firstName || m.fullName(s)) : 'a student'} — why?`,
       h('span', { class: 'grow' }),
-      undo ? h('button', { class: 'link', onclick: async () => { await db.remove('entries', entryId); closeReason(); toast('Minus taken back.'); } }, 'Undo') : null,
+      undo ? h('button', { class: 'link', onclick: async () => { await db.remove('entries', entryId); closeReason(); toast(`${what[0].toUpperCase()}${what.slice(1)} taken back.`); } }, 'Undo') : null,
       h('button', { class: 'icon', 'aria-label': 'No reason', title: 'No reason', onclick: closeReason }, '✕')),
-    h('div', { class: 'chips' }, m.minusReasons().map((r) => h('button', {
+    presets.length ? h('div', { class: 'chips' }, presets.map((r) => h('button', {
       class: `chip ${e.text === r ? 'active' : ''}`, onclick: () => save(r),
-    }, r))),
+    }, r))) : null,
     h('div', { class: 'inline-form' }, own, h('button', { class: 'primary', onclick: () => save(own.value) }, 'Save'),
       e.text ? h('button', { onclick: () => save('') }, 'No reason') : null)));
 }

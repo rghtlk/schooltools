@@ -316,7 +316,7 @@ export function recordedDays(course) {
 // Every student of the class is listed, also those without a mark. Kinds are
 // named by meaning — plus, star (super-plus), minus — never by symbol.
 
-const MARK_KINDS = ['plus', 'star', 'minus'];
+export const MARK_KINDS = ['plus', 'star', 'minus'];
 
 function counted(ents) {
   const ids = Object.fromEntries(MARK_KINDS.map((k) => [k, ents.filter((e) => e.kind === k).map((e) => e.id)]));
@@ -394,14 +394,25 @@ export function symbols() {
 export const setSymbols = (next) => db.put('settings', { ...symbols(), ...next }, 'symbols');
 export const resetSymbols = () => db.put('settings', { ...DEFAULT_SYMBOLS }, 'symbols');
 
-// The preset reasons offered when a minus is given (⚙ Settings, shared by
-// every device). A reason is stored as the entry's text.
-export const DEFAULT_MINUS_REASONS = ['No homework', 'Not prepared', 'Disturbing', 'No materials', 'Phone', 'Late'];
-export function minusReasons() {
-  const saved = db.get('settings', 'minusReasons');
-  return Array.isArray(saved?.reasons) ? saved.reasons.filter((r) => typeof r === 'string' && r.trim()) : [...DEFAULT_MINUS_REASONS];
+// The preset reasons offered when a mark is given, one list per kind (⚙
+// Settings, shared by every device), and whether the reason panel opens after
+// that kind at all. A reason is stored as the entry's text. Settings record
+// `${kind}Reasons`: {reasons: [...], ask: bool} — the minus record predates
+// `ask`, which is on when missing.
+export const DEFAULT_REASONS = {
+  plus: ['Good answer', 'Homework presented', 'Active participation', 'Helped others'],
+  star: ['Excellent answer', 'Presented at the board', 'Extra work'],
+  minus: ['No homework', 'Not prepared', 'Disturbing', 'No materials', 'Phone', 'Late'],
+};
+const reasonsRecord = (kind) => db.get('settings', `${kind}Reasons`);
+export function reasonsFor(kind) {
+  const saved = reasonsRecord(kind);
+  return Array.isArray(saved?.reasons) ? saved.reasons.filter((r) => typeof r === 'string' && r.trim()) : [...(DEFAULT_REASONS[kind] || [])];
 }
-export const setMinusReasons = (reasons) => db.put('settings', { reasons: reasons.map((r) => r.trim()).filter(Boolean) }, 'minusReasons');
+export const asksReason = (kind) => MARK_KINDS.includes(kind) && reasonsRecord(kind)?.ask !== false;
+export const setReasons = (kind, reasons) => db.put('settings',
+  { reasons: reasons.map((r) => r.trim()).filter(Boolean), ask: asksReason(kind) }, `${kind}Reasons`);
+export const setAsksReason = (kind, ask) => db.put('settings', { reasons: reasonsFor(kind), ask: !!ask }, `${kind}Reasons`);
 
 // --- how a student stands --------------------------------------------------
 
