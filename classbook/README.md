@@ -308,6 +308,32 @@ date with a mark or an absence. The file also lists `dates`, `from` and `to`.
                          "minus": 0, "entries": {…}}, …]}]}
 ```
 
+Both files also carry the records themselves under `records` — every mark
+and comment with its ID, reason and time, and the absences — so that they can
+be imported on another device:
+
+```json
+"records": {"entries": [{"id": "…", "studentId": "…", "date": "2026-09-29", "kind": "minus",
+                         "text": "Phone", "at": 1790000000000}, …],
+            "absences": [{"studentId": "…", "date": "2026-09-29"}]}
+```
+
+**Import marks (JSON)…** (next to the exports) brings a day or course export
+from another device into this course — e.g. the marks of a phone that cannot
+reach the computer right now: export on the phone, AirDrop or send the file
+over, import it on the computer. Every mark keeps its **ID** and the time it
+was given, so when the phone syncs later, its marks and the imported ones are
+the same records — nothing is doubled; a mark deleted on the phone after the
+export is deleted on the computer too. It only adds: marks already here (same
+ID) stay as they are (a missing reason is filled in), and what was deleted here
+stays deleted. Before anything changes it shows what is new — marks per kind,
+comments, absences, days — and what it skips. The file must be from this
+course (a file of another course is refused), and marks of students not in the
+class are skipped. Older export files without `records` (from a phone that has not
+been updated yet) work too: their marks come in by ID, without reasons,
+comments or times — as stand-ins that the phone's own versions, reasons
+included, replace when it syncs.
+
 There is no limit on marks per student per day. Each seat shows today's
 count (`+3 −1`), ✎ for a comment, and absent students are greyed out.
 

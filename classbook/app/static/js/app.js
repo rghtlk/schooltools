@@ -572,6 +572,10 @@ function courseScreen(course, date) {
         },
       }, 'Export day (JSON)'),
       exportCourseButton(course, cls),
+      h('button', {
+        title: 'Marks, comments and absences from a day or course export of another device — each mark keeps its ID, so nothing is doubled when the devices sync',
+        onclick: () => importScores(course),
+      }, 'Import marks (JSON)…'),
       gr.overviewButton(course),
       h('a', { class: 'button primary', href: `#/course/${course.id}/summary` }, 'Summary')));
   screen.classList.add('marking', `size-${markingSize()}`);
@@ -609,6 +613,46 @@ function exportCourseButton(course, cls) {
       m.download(`${name}.json`, JSON.stringify(m.courseScores(course), null, 2), 'application/json');
     },
   }, 'Export course (JSON)');
+}
+
+// A day or course export from another device (a phone that cannot reach the
+// computer right now): what it has that this device does not, added with the
+// same ids — so the next sync finds one record on both sides, not two.
+async function importScores(course) {
+  const picked = await pickJson();
+  if (!picked) return;
+  let plan;
+  try {
+    plan = m.planScoresImport(course, picked.doc);
+  } catch (e) {
+    alert(e.message);
+    return;
+  }
+  const sym = m.symbols();
+  const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+  const marks = [['plus', sym.plus], ['star', sym.star], ['minus', sym.minus]].filter(([k]) => plan.counts[k]).map(([k, s]) => `${s} ${plan.counts[k]}`);
+  const fmt = (d) => m.formatDate(d, { weekday: 'short', day: 'numeric', month: 'short' });
+  const days = plan.dates.length === 1 ? ` on ${fmt(plan.dates[0])}` : plan.dates.length ? ` on ${plan.dates.length} days (${fmt(plan.dates[0])} – ${fmt(plan.dates.at(-1))})` : '';
+  const news = [
+    marks.length ? `marks: ${marks.join('  ')}` : '',
+    plan.counts.comment ? n(plan.counts.comment, 'comment', 'comments') : '',
+    plan.absences.length ? n(plan.absences.length, 'absence', 'absences') : '',
+  ].filter(Boolean);
+  const lines = [
+    picked.name,
+    '',
+    news.length ? `New here — will be added${days}:\n  ${news.join('\n  ')}` : 'No marks in it are missing here.',
+    plan.reasons.length ? `${n(plan.reasons.length, 'reason', 'reasons')} for marks that have none here — will be added.` : '',
+    plan.same ? `${plan.same} already here (same ID) — left as they are.` : '',
+    plan.deleted ? `${plan.deleted} deleted here since — stay deleted.` : '',
+    plan.unknown ? `${plan.unknown} for students not in this class — skipped.` : '',
+    plan.invalid ? `${plan.invalid} unreadable — skipped.` : '',
+  ].filter(Boolean);
+  if (!plan.add.length && !plan.reasons.length && !plan.absences.length) { alert(lines.join('\n')); return; }
+  if (!confirm(`${lines.join('\n')}\n\nImport?`)) return;
+  const count = await m.applyScoresImport(course, plan);
+  toast(`Imported ${n(count, 'record', 'records')}. When the devices sync, each mark stays one mark.`);
+  db.sync();
 }
 
 // How big the marking screen is drawn, per device: smaller fits a whole

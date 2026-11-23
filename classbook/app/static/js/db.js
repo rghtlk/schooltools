@@ -101,6 +101,9 @@ export function all(tbl, pred) {
 // --- writing -----------------------------------------------------------------
 
 // ops: [{tbl, id?, data} | {tbl, id, delete: true}]. Returns the ids written.
+// An op may carry `updatedAt`: when the change was really made (a record
+// imported from another device's export). It is used unless what is here
+// already is later — so a deletion made after that time still wins.
 export async function write(ops) {
   const now = Date.now();
   const t = idb.transaction(['records', 'outbox'], 'readwrite');
@@ -113,7 +116,7 @@ export async function write(ops) {
       id,
       data: op.delete ? {} : op.data,
       // Strictly later than what is there, even if this clock is behind.
-      updated_at: Math.max(now, (prev?.updated_at ?? 0) + 1),
+      updated_at: Math.max(Number.isInteger(op.updatedAt) && op.updatedAt > 0 ? op.updatedAt : now, (prev?.updated_at ?? 0) + 1),
       device,
       deleted: !!op.delete,
     };

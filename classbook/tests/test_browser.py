@@ -563,3 +563,101 @@ def test_reason_panel_for_every_mark(server, browser):
     assert lists == ["Good answer", "Bonus", "No homework"]
     assert not errors
     ctx.close()
+
+
+def test_import_marks_from_an_offline_phone(server, browser):
+    """Marks exported on a phone that cannot sync, imported on the computer:
+    same ids, so after both sync each mark exists once; one deleted on the
+    phone after the export stays deleted; an old-format file works too."""
+    url, _ = server
+    ctx_p, phone, errs_p = open_app(browser, url)
+    ctx_c, comp, errs_c = open_app(browser, url)
+    ids = phone.evaluate("""async () => { const db = await import('/js/db.js');
+      const classId = await db.put('classes', { name: 'Imp', rows: 1, cols: 2 });
+      const [a, b] = await db.write([
+        { tbl: 'students', data: { classId, firstName: 'Erika', lastName: 'A', photo: null, seat: null } },
+        { tbl: 'students', data: { classId, firstName: 'Max', lastName: 'B', photo: null, seat: null } }]);
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      await db.sync();
+      return { a, b, courseId }; }""")
+    comp.evaluate("async () => { await (await import('/js/db.js')).sync(); }")
+    phone.route("**/api/sync", lambda r: r.abort())          # the phone is offline from here
+    doc = phone.evaluate("""async ({ a, b, courseId }) => { const db = await import('/js/db.js'); const m = await import('/js/model.js');
+      const p1 = await m.addEntry(courseId, a, '2026-10-05', 'plus', 'Good answer');
+      await m.addEntry(courseId, a, '2026-10-05', 'minus', 'Phone');
+      await m.addEntry(courseId, b, '2026-10-05', 'comment', 'asked well');
+      const gone = await m.addEntry(courseId, b, '2026-10-06', 'star');
+      await m.setAbsent(courseId, b, '2026-10-05', true);
+      const doc = m.courseScores(db.get('courses', courseId));
+      await new Promise((r) => setTimeout(r, 5));
+      await db.remove('entries', gone);                    // deleted on the phone after the export
+      return { doc, day: m.dayScores(db.get('courses', courseId), '2026-10-05'), p1, gone }; }""", ids)
+    plan = comp.evaluate("""async ({ doc, courseId }) => { const db = await import('/js/db.js'); const m = await import('/js/model.js');
+      const course = db.get('courses', courseId);
+      const plan = m.planScoresImport(course, doc);
+      const n = await m.applyScoresImport(course, plan);
+      const again = m.planScoresImport(course, doc);           // a second import adds nothing
+      let wrong = ''; try { m.planScoresImport({ ...course, id: 'other' }, doc); } catch (e) { wrong = e.message; }
+      return { counts: plan.counts, absences: plan.absences.length, n, againAdd: again.add.length + again.absences.length, againSame: again.same, wrong }; }""",
+        {"doc": doc["doc"], "courseId": ids["courseId"]})
+    assert plan["counts"] == {"plus": 1, "star": 1, "minus": 1, "comment": 1} and plan["absences"] == 1 and plan["n"] == 5
+    assert plan["againAdd"] == 0 and plan["againSame"] == 5
+    assert "not this one" in plan["wrong"]
+    # Both sync: each mark once, the reasons kept, the one deleted on the phone gone.
+    phone.unroute("**/api/sync")
+    for _ in range(2):
+        for p in (phone, comp):
+            p.evaluate("async () => { await (await import('/js/db.js')).sync(); }")
+    state = lambda p: p.evaluate("""async (courseId) => { const m = await import('/js/model.js');
+      return { ents: m.entries(courseId).map((e) => `${e.kind}:${e.text || ''}`).sort(),
+               abs: m.absences(courseId).length }; }""", ids["courseId"])
+    want = {"ents": ["comment:asked well", "minus:Phone", "plus:Good answer"], "abs": 1}
+    assert state(phone) == want and state(comp) == want
+    # An older file (ids only, no records): nothing new, all known by id.
+    old = {k: v for k, v in doc["day"].items() if k != "records"}
+    r = comp.evaluate("""async ({ old, courseId }) => { const db = await import('/js/db.js'); const m = await import('/js/model.js');
+      const p = m.planScoresImport(db.get('courses', courseId), old); return [p.add.length, p.same]; }""",
+        {"old": old, "courseId": ids["courseId"]})
+    assert r == [0, 3]                                      # + and − by id, and the absence
+    # The marking page offers the import.
+    comp.goto(f"{url}/#/course/{ids['courseId']}")
+    comp.wait_for_selector("text=Import marks (JSON)…")
+    assert not errs_p and not errs_c
+    ctx_p.close()
+    ctx_c.close()
+
+
+def test_old_format_import_keeps_the_phones_reasons(server, browser):
+    """A file from a phone still on the old version (ids only): the marks come
+    in as stand-ins, and the phone's own versions — with reasons — win at sync."""
+    url, _ = server
+    ctx_p, phone, errs_p = open_app(browser, url)
+    ctx_c, comp, errs_c = open_app(browser, url)
+    ids = phone.evaluate("""async () => { const db = await import('/js/db.js');
+      const classId = await db.put('classes', { name: 'Old', rows: 1, cols: 1 });
+      const a = await db.put('students', { classId, firstName: 'Erika', lastName: 'A', photo: null, seat: null });
+      const courseId = await db.put('courses', { classId, name: 'C', slots: [] });
+      await db.sync();
+      return { a, courseId }; }""")
+    comp.evaluate("async () => { await (await import('/js/db.js')).sync(); }")
+    phone.route("**/api/sync", lambda r: r.abort())
+    doc = phone.evaluate("""async ({ a, courseId }) => { const db = await import('/js/db.js'); const m = await import('/js/model.js');
+      await m.addEntry(courseId, a, '2026-10-05', 'minus', 'Phone');
+      await m.setAbsent(courseId, a, '2026-10-05', true);
+      const { records, ...old } = m.dayScores(db.get('courses', courseId), '2026-10-05');
+      return old; }""", ids)
+    n = comp.evaluate("""async ({ doc, courseId }) => { const db = await import('/js/db.js'); const m = await import('/js/model.js');
+      const course = db.get('courses', courseId);
+      return m.applyScoresImport(course, m.planScoresImport(course, doc)); }""", {"doc": doc, "courseId": ids["courseId"]})
+    assert n == 2
+    comp.evaluate("async () => { await (await import('/js/db.js')).sync(); }")
+    phone.unroute("**/api/sync")
+    for _ in range(2):
+        for p in (phone, comp):
+            p.evaluate("async () => { await (await import('/js/db.js')).sync(); }")
+    for p in (phone, comp):
+        assert p.evaluate("""async (c) => { const m = await import('/js/model.js');
+          return [m.entries(c).map((e) => `${e.kind}:${e.text}`), m.absences(c).length]; }""", ids["courseId"]) == [["minus:Phone"], 1]
+    assert not errs_p and not errs_c
+    ctx_p.close()
+    ctx_c.close()

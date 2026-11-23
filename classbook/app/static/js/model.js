@@ -315,6 +315,11 @@ export function recordedDays(course) {
 //
 // Every student of the class is listed, also those without a mark. Kinds are
 // named by meaning — plus, star (super-plus), minus — never by symbol.
+//
+// Both also carry the records themselves, so that the file can be imported on
+// another device (importScores below) as exactly these records:
+//   records: {entries: [{id, studentId, date, kind, text, at}],   kind also "comment"
+//             absences: [{studentId, date}]}
 
 export const MARK_KINDS = ['plus', 'star', 'minus'];
 
@@ -344,6 +349,7 @@ export function dayScores(course, date) {
       id: s.id, lastName: s.lastName, firstName: s.firstName, absent: away.has(s.id),
       ...counted(ents.filter((e) => e.studentId === s.id)),
     })),
+    records: scoreRecords(course, (x) => x.date === date),
   };
 }
 
@@ -367,7 +373,110 @@ export function courseScores(course) {
         ...counted(mine), days,
       };
     }),
+    records: scoreRecords(course),
   };
+}
+
+const scoreRecords = (course, pred) => ({
+  entries: entries(course.id, pred).map(({ id, studentId, date, kind, text, at }) => ({ id, studentId, date, kind, text: text || '', at })),
+  absences: absences(course.id, pred).map(({ studentId, date }) => ({ studentId, date })),
+});
+
+// --- importing such a file -----------------------------------------------------
+//
+// The marks given on another device (a phone with no connection to the
+// computer), brought over as an export file. Every entry keeps its id — so
+// once the two devices sync, the phone's mark and the imported one are the
+// same record, not two — and the time it was given, so a mark deleted on the
+// phone after the export stays deleted. An absence has its fixed id anyway.
+// Only adds: what is here already is kept, what was deleted here stays
+// deleted; a mark here without a reason takes the file's reason.
+// Files from before `records` existed only have the ids per kind and day:
+// those marks come without reason or time (the time of the export is shown),
+// and count as older than anything — so when the phone syncs, its own
+// versions, with their reasons, replace these stand-ins.
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ENTRY_KINDS = [...MARK_KINDS, 'comment'];
+
+export function planScoresImport(course, doc) {
+  if (!doc || doc.classbook !== 1 || !['day-scores', 'course-scores'].includes(doc.kind)) {
+    throw new Error('This is not a Classbook export of a day or a course (Export day / Export course).');
+  }
+  if (doc.course?.id !== course.id) {
+    throw new Error(`This file is from the course “${doc.course?.name || '?'}”${doc.class?.name ? ` of ${doc.class.name}` : ''}, not this one. Open that course and import it there.`);
+  }
+  const exportedAt = Date.parse(doc.exported) || Date.now();
+  const list = Array.isArray(doc.students) ? doc.students : [];
+  let ents = [];
+  let abs = [];
+  if (doc.records && typeof doc.records === 'object') {
+    ents = Array.isArray(doc.records.entries) ? doc.records.entries : [];
+    abs = Array.isArray(doc.records.absences) ? doc.records.absences : [];
+  } else {
+    // An older file: rebuilt from the ids per kind (and per day).
+    const fromIds = (studentId, date, ids) => MARK_KINDS.flatMap((kind) =>
+      (Array.isArray(ids?.[kind]) ? ids[kind] : []).map((id) => ({ id, studentId, date, kind, rebuilt: true })));
+    for (const s of list) {
+      if (doc.kind === 'day-scores') {
+        ents.push(...fromIds(s?.id, doc.date, s?.entries));
+        if (s?.absent === true) abs.push({ studentId: s.id, date: doc.date, rebuilt: true });
+      } else {
+        for (const d of Array.isArray(s?.days) ? s.days : []) {
+          ents.push(...fromIds(s?.id, d?.date, d?.entries));
+          if (d?.absent === true) abs.push({ studentId: s.id, date: d.date, rebuilt: true });
+        }
+      }
+    }
+  }
+
+  const inClass = (id) => typeof id === 'string' && db.get('students', id)?.classId === course.classId;
+  const plan = { add: [], reasons: [], absences: [], same: 0, deleted: 0, unknown: 0, invalid: 0, counts: { plus: 0, star: 0, minus: 0, comment: 0 } };
+  const seen = new Set();
+  for (const e of ents) {
+    const ok = e && typeof e.id === 'string' && e.id.length > 0 && e.id.length <= 200 && ENTRY_KINDS.includes(e.kind)
+      && typeof e.date === 'string' && DATE_RE.test(e.date) && (e.text == null || typeof e.text === 'string');
+    if (!ok || seen.has(e.id)) { plan.invalid++; continue; }
+    seen.add(e.id);
+    if (!inClass(e.studentId)) { plan.unknown++; continue; }
+    const text = (e.text || '').trim().slice(0, 2000);
+    const at = Number.isFinite(e.at) && e.at > 0 ? Math.round(e.at) : exportedAt;
+    const here = db.peek('entries', e.id);
+    if (here?.deleted) { plan.deleted++; continue; }
+    if (here) {
+      if (text && !(here.data.text || '').trim() && here.data.kind === e.kind) plan.reasons.push({ id: e.id, text });
+      else plan.same++;
+      continue;
+    }
+    if (e.kind === 'comment' && !text) { plan.invalid++; continue; }
+    plan.add.push({ id: e.id, at: e.rebuilt === true ? 1 : at, data: { courseId: course.id, studentId: e.studentId, date: e.date, kind: e.kind, text, at } });
+    plan.counts[e.kind]++;
+  }
+  const seenAbs = new Set();
+  for (const a of abs) {
+    if (!a || typeof a.date !== 'string' || !DATE_RE.test(a.date)) { plan.invalid++; continue; }
+    if (!inClass(a.studentId)) { plan.unknown++; continue; }
+    const id = absenceId(course.id, a.studentId, a.date);
+    if (seenAbs.has(id)) continue;
+    seenAbs.add(id);
+    const here = db.peek('absences', id);
+    if (here?.deleted) plan.deleted++;
+    else if (here) plan.same++;
+    else plan.absences.push({ id, studentId: a.studentId, date: a.date, at: a.rebuilt === true ? 1 : exportedAt });
+  }
+  plan.dates = [...new Set([...plan.add.map((x) => x.data.date), ...plan.absences.map((x) => x.date)])].sort();
+  return plan;
+}
+
+export async function applyScoresImport(course, plan) {
+  const ops = [
+    ...plan.add.map((x) => ({ tbl: 'entries', id: x.id, data: x.data, updatedAt: x.at })),
+    ...plan.reasons.map((x) => ({ tbl: 'entries', id: x.id, data: { ...db.get('entries', x.id), id: undefined, text: x.text } })),
+    ...plan.absences.map((x) => ({ tbl: 'absences', id: x.id, data: { courseId: course.id, studentId: x.studentId, date: x.date }, updatedAt: x.at })),
+  ];
+  for (const op of ops) if (op.data && 'id' in op.data) delete op.data.id;
+  if (ops.length) await db.write(ops);
+  return ops.length;
 }
 
 // --- how the marks look ------------------------------------------------------
