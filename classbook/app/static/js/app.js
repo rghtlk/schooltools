@@ -4,7 +4,7 @@
 //   #/                          classes, with their courses
 //   #/class/:id/:tab            courses | seating | students
 //   #/course/:id?d=YYYY-MM-DD   marking: +, −, comments, absent
-//   #/course/:id/summary        totals and day-by-day, CSV export
+//   #/course/:id/summary        grades (by default), totals and day-by-day, CSV export
 //   #/course/:id/plan|setup     planning (planviews.js)
 //   #/year/:id                  a school year's calendar and free days (planviews.js)
 //   #/settings                  sync, phone setup, display, backup
@@ -892,7 +892,7 @@ function summaryScreen(course, q) {
   const cls = db.get('classes', course.classId);
   const from = q.get('from') || '';
   const to = q.get('to') || '';
-  const tab = q.get('tab') || 'totals';
+  const tab = q.get('tab') || 'grades';   // the grades first; Totals and By date a tab away
   const { rows, dates } = m.summarise(course, from, to);
   // The name search: only filters what is shown — averages and exports stay
   // over the whole class.

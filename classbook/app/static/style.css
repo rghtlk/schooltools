@@ -477,10 +477,8 @@ button.ghost, .button.ghost { background: transparent; }
 .grades-table .cat-head { text-align: center; border-left: 2px solid var(--line); color: var(--ink); }
 .grades-table .sub-head { max-width: 9rem; font-weight: 500; vertical-align: top; }
 .grades-table .sub-head .sub-name { overflow: hidden; text-overflow: ellipsis; }
-.grades-table .share { all: unset; cursor: pointer; color: var(--ink2); font-size: .85rem; font-weight: 400; padding: 0 .2rem; border-radius: 4px; border-bottom: 1px dashed currentColor; }
-.grades-table .share:hover, .grades-table .share:focus-visible { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
-.grades-table .share-edit { font-size: .85rem; font-weight: 400; white-space: nowrap; }
-.grades-table .share-input { width: 5rem; padding: .1rem .3rem; font-size: .85rem; text-align: right; }
+.grades-table .share, .summary .share { all: unset; cursor: pointer; color: var(--ink2); font-size: .85rem; font-weight: 400; padding: 0 .2rem; border-radius: 4px; border-bottom: 1px dashed currentColor; }
+.grades-table .share:hover, .grades-table .share:focus-visible, .summary .share:hover, .summary .share:focus-visible { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .grades-table .pct { margin-left: .15rem; }
 .grades-table .counts span + span { margin-left: .45rem; }
 .grades-table .mode-chip { all: unset; cursor: pointer; margin-top: .2rem; padding: 0 .35rem; border: 1px solid var(--line); border-radius: 999px; font-size: .72rem; font-weight: 500; color: var(--ink2); line-height: 1.4; }
@@ -544,3 +542,40 @@ button.ghost, .button.ghost { background: transparent; }
 .export-dialog h3 { margin: .9rem 0 .3rem; font-size: .95rem; }
 .export-options { display: flex; flex-wrap: wrap; gap: .4rem 1.1rem; margin: .3rem 0; }
 .export-group { margin: .4rem 0; }
+
+/* --- grades: averaged grades and ±1 adjustments ------------------------------ */
+.grade-of { color: var(--ink2); white-space: nowrap; }
+.shift { white-space: nowrap; }
+.shift-1 { color: var(--minus); }
+.shift--1 { color: var(--plus); }
+.adjust-row { margin: .2rem 0 .5rem; }
+.grades-table .cat-head .fold { border: 0; background: none; color: var(--ink2); cursor: pointer; padding: 0 .35rem 0 0; font: inherit; font-size: .85em; min-height: 0; }
+.grades-table .cat-head .fold:hover { color: var(--accent); }
+.grades-table .cat-head.folded { white-space: nowrap; }
+.grades-table .fail-chip { border: 1px solid var(--line); background: none; color: var(--ink2); border-radius: 999px; padding: 0 .4rem; font: inherit; font-size: .75em; min-height: 0; cursor: pointer; white-space: nowrap; }
+.grades-table .fail-chip.on { background: var(--minus-bg); color: var(--minus); border-color: var(--minus); font-weight: 600; }
+
+/* The student's name stays in view while the table scrolls sideways; the
+   cell needs a solid background so the columns pass beneath it. */
+.grades-table tbody td:first-child,
+.grades-table thead tr:first-child th:first-child {
+  position: sticky; left: 0; z-index: 1;
+  background-color: var(--surface);
+  box-shadow: inset -1px 0 0 var(--line), 4px 0 6px -4px rgba(0, 0, 0, .18);
+}
+.grades-table thead tr:first-child th:first-child { z-index: 3; background-color: var(--surface2); }
+/* The row under the mouse, shaded — laid over the cells' own colours
+   (the final columns, A / M) instead of replacing them. */
+.grades-table tbody tr:hover > td { background-image: linear-gradient(color-mix(in srgb, var(--accent) 10%, transparent), color-mix(in srgb, var(--accent) 10%, transparent)); }
+
+/* --- the shares of one level, edited together --------------------------------- */
+.shares-table { width: auto; margin: .4rem 0; }
+.shares-table td { border: 0; padding: .25rem .5rem .25rem 0; }
+.shares-table .share-value { width: 6rem; text-align: right; }
+.share-foot { margin: .3rem 0 .6rem; font-weight: 600; }
+.share-sum .ok { color: var(--plus); }
+.share-sum .off { color: var(--minus); font-weight: 500; }
+.shares-dialog button.active { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.shares-dialog .entry-mode { align-items: center; margin: .2rem 0 .3rem; }
+.shares-dialog .as-pct { display: inline-block; min-width: 4.5rem; }
+.shares-dialog .by-max-note:empty { display: none; }

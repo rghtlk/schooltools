@@ -21,6 +21,21 @@
 //   final %          = Σ weight · category % / Σ weight, over the categories with a value
 //   grade            = from the course's scale (default 87.5 / 75 / 62.5 / 50 % for 1–4)
 //
+// Two options change that, per course:
+//   * a category with `adjust: {up, down}` (e.g. labs) has no weight: its
+//     category % ≥ up makes the grade one better, < down one worse (1…5);
+//   * participation with `thresholds: [t1, t2, t3, t4]` is graded by the net
+//     count ● + ★ − ✕: ≥ t1 a 1, ≥ t2 a 2, ≥ t3 a 3, ≥ t4 a 4, else a 5 — a
+//     whole number as it is, a fraction (0.6) times the course's days with
+//     records (of all students, so the same bar for everyone); no mark at
+//     all is a 5 (once the course has any records). Then
+//     the final is an average of grades: every weighted category gets its
+//     grade (from the scale; participation from the thresholds), and
+//     Σ weight · grade / Σ weight, x.5 rounded to the worse grade (4.5 → 5),
+//     is the grade before the adjustments.
+// And a weighted category with `failsAll: true` (participation too): a 5 in
+// it makes the final grade a 5, whatever the average and the adjustments.
+//
 //   #/course/:id/grades            categories, weights, submissions, scale, CSV import
 //   #/course/:id/grades/:subId     points of one submission
 
@@ -77,11 +92,46 @@ export const hasOwnWeight = (sub) => num(sub.weight) != null;
 export const setSubWeight = (sub, weight) => db.patch('submissions', sub.id, { weight: weight == null ? null : Math.max(0, weight) });
 
 export function setWeight(course, cat, weight) {
-  if (cat.kind === 'participation') {
-    return db.put('categories', { courseId: course.id, kind: 'participation', name: 'Participation', weight, position: 0 }, partId(course.id));
-  }
+  if (cat.kind === 'participation') return patchParticipation(course, { weight });
   return db.patch('categories', cat.id, { weight });
 }
+
+// The participation record may not exist yet (built in): written whole, with
+// what it already has kept.
+export function patchParticipation(course, fields) {
+  const { id: _, ...cur } = categories(course)[0];
+  return db.put('categories', { ...cur, courseId: course.id, kind: 'participation', name: 'Participation', position: 0, ...fields }, partId(course.id));
+}
+
+// --- participation by thresholds, categories as a ±1 adjustment ---------------
+
+export const DEFAULT_THRESHOLDS = [10, 6, 3, 0];
+export const DEFAULT_ADJUST = { up: 75, down: 50 };
+// [t1…t4] — each at most the one before — or null when not graded so.
+export function thresholdsOf(course) {
+  const t = categories(course)[0].thresholds;
+  return Array.isArray(t) && t.length === 4 && t.every((v) => Number.isFinite(v)) ? t : null;
+}
+export const setThresholds = (course, t) => patchParticipation(course, { thresholds: t });
+// A whole number is a count of its own; anything else (0.6) a fraction of the
+// days with records in the course — the same for every student.
+export const isFraction = (v) => !Number.isInteger(v);
+export const effectiveThresholds = (t, days) => t.map((v) => (isFraction(v) ? v * days : v));
+export const gradeByThresholds = (t, net) => { for (let g = 0; g < 4; g++) if (net >= t[g]) return g + 1; return 5; };
+
+export function adjustOf(cat) {
+  const a = cat?.adjust;
+  return a && Number.isFinite(a.up) && Number.isFinite(a.down) ? a : null;
+}
+export const setAdjust = (cat, adjust) => db.patch('categories', cat.id, { adjust });
+// The weight that counts: none for an adjustment.
+export const catWeight = (c) => (adjustOf(c) ? 0 : num(c.weight) ?? 0);
+// x.5 to the worse grade (4.5 → 5); the average rounded to two places first, as shown.
+export const roundGrade = (avg) => Math.min(5, Math.max(1, Math.floor(Math.round(avg * 100) / 100 + 0.5)));
+export const setFailsAll = (course, cat, on) => (cat.kind === 'participation'
+  ? patchParticipation(course, { failsAll: !!on }) : db.patch('categories', cat.id, { failsAll: !!on }));
+// Only a category in the average can fail the whole course.
+export const failsAll = (c) => !!c.failsAll && !adjustOf(c);
 
 export const scaleOf = (course) => (Array.isArray(course.gradeScale) && course.gradeScale.length === 4 ? course.gradeScale.map(Number) : DEFAULT_SCALE);
 export function gradeFor(course, pct) {
@@ -105,11 +155,16 @@ export function participationPct(course, studentId) {
 }
 
 // Every student's percentages: per submission, per category, final, grade —
-// and the points behind them (perSubPts: points; perCatPts: {got, max}, for
+// with participation by thresholds `avgGrade` instead of `final`; `base` the
+// grade before the ±1 adjustments, `shift` their sum, `perCatGrade` each
+// weighted category's grade, `net` ● + ★ − ✕ — and the points behind them (perSubPts: points; perCatPts: {got, max}, for
 // participation the positive marks of all marks; marks: participation's counts
 // of ● ★ ✕ and days absent), and `days`: the days with anything recorded.
 export function computeGrades(course) {
   const cats = categories(course);
+  const days = m.recordedDays(course).length;
+  const thresholds = thresholdsOf(course);
+  const eff = thresholds ? effectiveThresholds(thresholds, days) : null;
   const subs = new Map(cats.map((c) => [c.id, c.kind === 'participation' ? [] : submissions(c.id)]));
   const rows = m.students(course.classId).map((s) => {
     const perSub = {};
@@ -121,6 +176,13 @@ export function computeGrades(course) {
     const missing = new Set();
     let acc = 0;
     let wsum = 0;
+    let gacc = 0;
+    let gsum = 0;
+    let net = null;
+    let shift = 0;
+    const perCatGrade = {};
+    const failedIn = [];   // categories with a 5 that make the final a 5
+    const shifts = {};   // category id -> −1 (one better) | 0 | +1 (one worse)
     for (const c of cats) {
       let pct = null;
       if (c.kind === 'participation') {
@@ -152,14 +214,31 @@ export function computeGrades(course) {
         perCatPts[c.id] = any ? { got, max } : null;
       }
       perCat[c.id] = pct;
-      const w = num(c.weight) ?? 0;
+      const adj = adjustOf(c);
+      if (adj) {
+        if (pct != null) { shifts[c.id] = pct >= adj.up ? -1 : pct < adj.down ? 1 : 0; shift += shifts[c.id]; }
+        continue;
+      }
+      // By thresholds, no mark at all is a 5 — once the course has any records
+      // (before that, nobody is graded on participation).
+      const unmarked = c.kind === 'participation' && thresholds && !marks.all && days > 0;
+      if (c.kind === 'participation' && (marks.all || unmarked)) net = marks.plus + marks.star - marks.minus;
+      const g = c.kind === 'participation' && thresholds ? (marks.all ? gradeByThresholds(eff, net) : unmarked ? 5 : null) : gradeFor(course, pct);
+      perCatGrade[c.id] = g;
+      const w = catWeight(c);
       if (pct != null && w > 0) { acc += w * pct; wsum += w; }
+      if (g != null && w > 0) { gacc += w * g; gsum += w; }
+      if (g === 5 && w > 0 && failsAll(c)) failedIn.push(c.id);
     }
     // Rounded once, as it is shown: the grade follows the number on screen.
-    const final = wsum ? Math.round((acc / wsum) * 10) / 10 : null;
-    return { student: s, perSub, perCat, perSubPts, perCatPts, marks, absent, missing, final, grade: gradeFor(course, final) };
+    const final = !thresholds && wsum ? Math.round((acc / wsum) * 10) / 10 : null;
+    const avgGrade = thresholds && gsum ? Math.round((gacc / gsum) * 100) / 100 : null;
+    const base = thresholds ? (avgGrade == null ? null : roundGrade(avgGrade)) : gradeFor(course, final);
+    const adjusted = base == null ? null : Math.min(5, Math.max(1, base + shift));
+    const grade = failedIn.length ? 5 : adjusted;
+    return { student: s, perSub, perCat, perSubPts, perCatPts, perCatGrade, marks, net, absent, missing, final, avgGrade, base, shift, shifts, adjusted, failedIn, grade };
   });
-  return { cats, subs, rows, days: m.recordedDays(course).length };
+  return { cats, subs, rows, days, thresholds, effective: eff, byGrades: !!thresholds };
 }
 
 // Removing things together with what hangs off them.
@@ -265,7 +344,7 @@ export function maxOfPoints(v) {
   return outOf ? Number(outOf[2].replace(',', '.')) : null;
 }
 
-// "Aufgabe: NSCSU01: Labor … (Punkte)" → "NSCSU01: Labor …"
+// "Aufgabe: Lab 1: Measurements … (Punkte)" → "Lab 1: Measurements …"
 export const columnTitle = (header) => header.replace(/^(Aufgabe|Test|Assignment|Quiz|Forum|Workshop)\s*:\s*/i, '').replace(/\s*\((Punkte|Points|Real|Prozentsatz|Percentage)\)\s*$/i, '').trim();
 
 const FIRST = /^(vorname|first ?name|given ?name|firstname)$/i;
@@ -402,19 +481,31 @@ function subWeightInput(sub, extra = {}) {
 export function gradesScreen(course) {
   const cls = db.get('classes', course.classId);
   const cats = categories(course);
-  const weights = cats.map((c) => num(c.weight) ?? 0);
+  const weights = cats.map(catWeight);
   const wsum = weights.reduce((a, b) => a + b, 0);
   const studs = m.students(course.classId);
+  const thresholds = thresholdsOf(course);
+  const sym = m.symbols();
 
-  const weightInput = (c) => catWeightInput(course, c);
+  const weightInput = (c) => (adjustOf(c) ? h('span', { class: 'muted', title: 'An adjustment: no weight — it makes the grade one better or one worse' }, '±1') : catWeightInput(course, c));
 
   const catRow = (c, i) => h('tr', {},
     h('td', c.kind === 'participation'
-      ? [h('strong', 'Participation'), h('div', { class: 'muted small' }, `${m.symbols().plus} and ${m.symbols().star} against ${m.symbols().minus}: (${m.symbols().plus}+${m.symbols().star}) / all marks`)]
+      ? [h('strong', 'Participation'), h('div', { class: 'muted small' }, thresholds
+        ? `graded by ${sym.plus} + ${sym.star} − ${sym.minus}: thresholds below`
+        : `${sym.plus} and ${sym.star} against ${sym.minus}: (${sym.plus}+${sym.star}) / all marks`)]
       : h('input', { value: c.name, 'aria-label': 'Category name', dataset: { focusKey: `n-${c.id}` }, onchange: (e) => e.target.value.trim() && db.patch('categories', c.id, { name: e.target.value.trim() }) })),
     h('td', { class: 'num' }, weightInput(c)),
-    h('td', { class: 'num muted' }, wsum ? `${fmt((100 * weights[i]) / wsum, 1)} %` : '–'),
+    h('td', { class: 'num' }, adjustOf(c) ? '' : h('button', {
+      type: 'button', class: 'share', title: 'Click to change the shares of all categories',
+      onclick: () => openSharesDialog(course, null),
+    }, wsum ? `${fmt((100 * weights[i]) / wsum, 1)} %` : '–')),
     h('td', { class: 'num muted' }, c.kind === 'participation' ? '' : `${submissions(c.id).length} submissions`),
+    h('td', { class: 'num' }, adjustOf(c) ? null : h('input', {
+      type: 'checkbox', checked: !!c.failsAll, 'aria-label': `A 5 in ${c.name} makes the final grade a 5`,
+      title: `A 5 in ${c.name} makes the final grade a 5, whatever the average`,
+      onchange: (e) => setFailsAll(course, c, e.target.checked),
+    })),
     h('td', c.kind === 'participation' ? null : h('button', {
       class: 'mini danger',
       onclick: () => {
@@ -431,8 +522,30 @@ export function gradesScreen(course) {
     const name = h('input', { placeholder: 'e.g. Test 1', required: true });
     const max = h('input', { type: 'number', min: 0, step: 'any', placeholder: 'max points', required: true, class: 'weight-input' });
     const date = h('input', { type: 'date' });
+    const adj = adjustOf(c);
+    const pctInput = (key, label) => h('input', {
+      type: 'number', min: 0, max: 100, step: 'any', value: adj[key], class: 'weight-input', 'aria-label': label,
+      dataset: { focusKey: `adj-${key}-${c.id}` },
+      onchange: (e) => {
+        const v = num(e.target.value);
+        const next = { ...adj, [key]: v ?? adj[key] };
+        if (v == null || next.down > next.up) { toast('“One worse below” must not be higher than “one better from”.'); e.target.value = adj[key]; return; }
+        setAdjust(c, next);
+      },
+    });
     return h('div', { class: 'card' },
-      h('h2', c.name, h('span', { class: 'muted small' }, `  · weight ${fmt(num(c.weight) ?? 0, 2)}`)),
+      h('h2', c.name, h('span', { class: 'muted small' }, adj ? '  · ±1 adjustment' : `  · weight ${fmt(num(c.weight) ?? 0, 2)}`)),
+      h('div', { class: 'row-buttons adjust-row' },
+        h('label', { class: 'size' }, 'Counts', h('select', {
+          'aria-label': `How ${c.name} counts`,
+          onchange: (e) => setAdjust(c, e.target.value === 'adjust' ? { ...DEFAULT_ADJUST } : null),
+        }, h('option', { value: 'weight', selected: !adj }, 'in the weighted average'),
+        h('option', { value: 'adjust', selected: !!adj }, 'as ±1 grade adjustment'))),
+        adj ? [
+          h('label', { class: 'size' }, 'one better from', pctInput('up', `${c.name}: one grade better from %`), '%'),
+          h('label', { class: 'size' }, 'one worse below', pctInput('down', `${c.name}: one grade worse below %`), '%'),
+        ] : null),
+      adj ? h('p', { class: 'hint' }, `Not in the average: a student’s ${c.name} % (over the submissions graded) of at least ${fmt(adj.up, 2)} % makes the grade one better, below ${fmt(adj.down, 2)} % one worse — never better than 1 or worse than 5. Without any ${c.name} result: no change.`) : null,
       subs.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'summary' },
         h('thead', h('tr', h('th', 'Submission'), h('th', 'Date'), h('th', { class: 'num' }, 'Max'),
           h('th', { class: 'num', title: 'Weight within the category; empty = by max points' }, 'Weight'), h('th', { class: 'num' }, 'Share'),
@@ -448,7 +561,10 @@ export function gradesScreen(course) {
             h('td', { class: 'muted' }, s.date ? m.formatDate(s.date, { day: 'numeric', month: 'short', year: 'numeric' }) : ''),
             h('td', { class: 'num' }, fmt(num(s.maxPoints), 2)),
             h('td', { class: 'num' }, subWeightInput(s)),
-            h('td', { class: 'num muted' }, wtotal ? `${fmt((100 * subWeight(s)) / wtotal, 0)} %` : '–'),
+            h('td', { class: 'num' }, h('button', {
+              type: 'button', class: 'share', title: `Click to change the shares within ${c.name}`,
+              onclick: (e) => { e.stopPropagation(); openSharesDialog(course, c.id); },
+            }, wtotal ? `${fmt((100 * subWeight(s)) / wtotal, 0)} %` : '–')),
             h('td', { class: 'num' }, `${pts.length} / ${studs.length}`, away ? h('span', { class: 'away small' }, ` · ${away} absent`) : null,
               lacking ? h('span', { class: 'missing small' }, ` · ${lacking} missing`) : null),
             h('td', { class: 'num' }, avg == null ? '–' : `${fmt(avg)} %`));
@@ -482,9 +598,12 @@ export function gradesScreen(course) {
     courseTabs(course, 'grades'),
     h('div', { class: 'card' },
       h('h2', 'Categories and weights'),
-      h('p', { class: 'hint' }, 'The final grade is the weighted average of the categories a student has results in. A weight of 0 leaves a category out.'),
+      h('p', { class: 'hint' }, thresholds
+        ? 'The final grade is the weighted average of the categories’ grades — each category’s % turned into a grade on the scale below, participation graded by its thresholds — x.5 rounded to the worse grade (4.5 → 5); then the ±1 adjustments. A weight of 0 leaves a category out. “5 → 5”: a 5 in that category makes the final grade a 5.'
+        : 'The final grade is the weighted average of the categories a student has results in, then the ±1 adjustments if any. A weight of 0 leaves a category out. “5 → 5”: a 5 in that category (its % on the scale) makes the final grade a 5.'),
       h('div', { class: 'table-wrap' }, h('table', { class: 'summary' },
-        h('thead', h('tr', h('th', 'Category'), h('th', { class: 'num' }, 'Weight'), h('th', { class: 'num' }, 'Share'), h('th', ''), h('th', ''))),
+        h('thead', h('tr', h('th', 'Category'), h('th', { class: 'num' }, 'Weight'), h('th', { class: 'num' }, 'Share'), h('th', ''),
+          h('th', { class: 'num', title: 'A 5 in this category makes the final grade a 5' }, '5 → 5'), h('th', ''))),
         h('tbody', cats.map(catRow)))),
       h('form', {
         class: 'inline-form',
@@ -495,6 +614,7 @@ export function gradesScreen(course) {
           newCat.value = '';
         },
       }, newCat, newWeight, h('button', { class: 'primary' }, 'Add category'))),
+    participationCard(course),
     cats.filter((c) => c.kind !== 'participation').map(subsCard),
     importCard(course, cats.filter((c) => c.kind !== 'participation')),
     h('div', { class: 'card' },
@@ -503,6 +623,57 @@ export function gradesScreen(course) {
       h('div', { class: 'row-buttons' }, [0, 1, 2, 3].map((i) => h('label', { class: 'size' }, `${i + 1}  from`, scaleInput(i), '%'))),
       h('button', { class: 'mini ghost', onclick: () => db.patch('courses', course.id, { gradeScale: DEFAULT_SCALE }) }, `Back to ${DEFAULT_SCALE.join(' / ')}`)),
     h('div', { class: 'row-buttons' }, link(`/course/${course.id}/summary?tab=grades`, 'All grades in the summary →')));
+}
+
+// Participation graded by thresholds on ● + ★ − ✕ — which also turns the final
+// into an average of grades. The controls, for the Grades tab and the summary.
+// A whole number is a count; a fraction (0.6) a share of the days with records.
+export function thresholdControls(course, { compact = false } = {}) {
+  const t = thresholdsOf(course);
+  const sym = m.symbols();
+  const days = m.recordedDays(course).length;
+  const eff = t ? effectiveThresholds(t, days) : null;
+  const input = (i) => h('input', {
+    type: 'number', step: 'any', value: t[i], class: 'weight-input', 'aria-label': `Grade ${i + 1} from net`,
+    title: isFraction(t[i]) ? `${t[i]} × ${days} days = ${fmt(eff[i], 2)}` : 'A whole number: the net count itself; a fraction like 0.6: that share of the days with records',
+    dataset: { focusKey: `t-${compact ? 's' : 'g'}-${i}` },
+    onclick: stop,
+    onchange: (e) => {
+      const v = num(e.target.value);
+      const undo = (msg) => { toast(msg); e.target.value = t[i]; e.target.blur(); };
+      if (v == null) return undo('Enter a number.');
+      if (isFraction(v) && Math.abs(v) >= 1) return undo('A fraction must lie between 0 and 1 (e.g. 0.6 = 60 % of the days with records); whole numbers are counts.');
+      const next = [...t];
+      next[i] = v;
+      const e2 = effectiveThresholds(next, days);
+      if (e2.some((x, k) => k && x > e2[k - 1])) return undo(`Each grade needs a lower threshold than the one before${next.some(isFraction) ? ` (fractions counted on today’s ${days} days with records)` : ''}.`);
+      setThresholds(course, next);
+    },
+  });
+  const toggle = h('label', { class: 'switch' },
+    h('input', { type: 'checkbox', checked: !!t, onchange: (e) => setThresholds(course, e.target.checked ? [...DEFAULT_THRESHOLDS] : null) }),
+    h('span', compact ? `Participation by thresholds (${sym.plus} + ${sym.star} − ${sym.minus})` : `Grade by thresholds on ${sym.plus} + ${sym.star} − ${sym.minus}`));
+  const fields = t ? [
+    [0, 1, 2, 3].map((i) => h('label', { class: 'size' }, `${i + 1}  from`, input(i),
+      isFraction(t[i]) ? h('span', { class: 'muted small' }, ` = ${fmt(eff[i], 1)}`) : null)),
+    h('span', { class: 'muted' }, 'below: 5'),
+  ] : null;
+  const anyFraction = t?.some(isFraction);
+  if (compact) {
+    return h('div', { class: 'toolbar thresholds-bar' }, toggle, fields,
+      anyFraction ? h('span', { class: 'muted small' }, `fractions × ${days} ${days === 1 ? 'day' : 'days'} with records`) : null);
+  }
+  return [
+    toggle,
+    t ? [
+      h('div', { class: 'row-buttons' }, fields),
+      h('p', { class: 'hint' }, `Every ${sym.plus} and ${sym.star} counts +1, every ${sym.minus} −1, over the whole course. A whole number is that net count; a fraction between 0 and 1 is a share of the days with records in this course (of all students, now ${days}) — 0.5 means at least half as many as there were such days. With this on, the final grade is an average of grades (see above). A student without any mark at all gets a 5 in participation (once the course has any records).`),
+    ] : h('p', { class: 'hint' }, `Off: participation is the share of positive marks, (${sym.plus} + ${sym.star}) / all marks, as a percentage like the other categories.`),
+  ];
+}
+
+function participationCard(course) {
+  return h('div', { class: 'card' }, h('h2', 'Participation'), thresholdControls(course));
 }
 
 export function submissionScreen(course, sub) {
@@ -897,38 +1068,172 @@ export const SHOW_MODES = [['pct', 'Percent'], ['points', 'Points'], ['both', 'P
 const validMode = (v) => SHOW_MODES.some(([k]) => k === v);
 const showMode = () => { const v = prefs.get('gradesShow', 'pct'); return validMode(v) ? v : 'pct'; };
 const columnModes = () => { const v = prefs.get('gradesShowCols', {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; };
-// Participation has one view more: its marks counted (● ★ ✕, days absent).
-const PART_MODES = [...SHOW_MODES, ['counts', 'Counts of marks and absences']];
-const CHIP = { pct: '%', points: 'pts', both: 'pts + %', counts: '● ★ ✕ A' };
-let editingShare = null;   // 'c-<id>' / 's-<id>': the share being typed
+// Categories folded to their total (ids, per device): their submissions'
+// columns are left out of the table and its CSV export.
+const foldedCats = () => { const v = prefs.get('gradesFolded', []); return new Set(Array.isArray(v) ? v : []); };
+const setFolded = (set) => { prefs.set('gradesFolded', [...set]); hooks.render(); };
+// Participation has two views more: its marks counted (● ★ ✕, days absent),
+// and those counts with its score next to them (the %, or with thresholds the
+// net count and its grade).
+const PART_MODES = [...SHOW_MODES, ['counts', 'Counts of marks and absences'], ['countsScore', 'Counts and score']];
+const CHIP = { pct: '%', points: 'pts', both: 'pts + %', counts: '● ★ ✕ A', countsScore: '● ★ ✕ A + score' };
 
-// The weight that gives item i the share pct (0–100) next to the others'
-// weights `rest`; null when that cannot be (100 % with others counting).
-export function weightForShare(pct, rest, current) {
-  if (rest <= 0) return pct > 0 ? (current > 0 ? current : 1) : 0;
-  if (pct >= 100) return null;
-  return Math.round(((pct * rest) / (100 - pct)) * 10000) / 10000;
+// --- the shares of one level, edited together ------------------------------
+//
+// The categories' shares of the final grade, or the submissions' shares
+// within one category: all typed at once, nothing else moving meanwhile; Save
+// once they add up to 100 %. Each weight is then its percentage. Categories
+// counted as ±1 adjustment have no share and are not listed. In a category,
+// "By max points" goes back to no weights of their own (a 20-point quiz counts
+// twice a 10-point one).
+export function openSharesDialog(course, categoryId = null) {
+  const root = document.getElementById('modal');
+  const cat = categoryId ? categories(course).find((c) => c.id === categoryId) : null;
+  if (categoryId && !cat) return;
+  const items = cat ? submissions(cat.id) : categories(course).filter((c) => !adjustOf(c));
+  if (!items.length) return;
+  const weightOf = (x) => (cat ? subWeight(x) : catWeight(x));
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const sharesOf = (weights) => { const t = weights.reduce((a, b) => a + b, 0); return weights.map((w) => (t ? round2((100 * w) / t) : 0)); };
+  // Percent: type the shares, Save at 100 %. Weights: type any numbers, the
+  // shares follow from them (2 / 1 / 1 → 50 / 25 / 25 %).
+  let entry = 'pct';
+  let byMax = !!cat && items.every((x) => !hasOwnWeight(x));
+  const pctOut = items.map(() => h('span', { class: 'muted small as-pct' }));
+  const inputs = items.map((x) => h('input', {
+    type: 'number', min: 0, step: 'any', class: 'weight-input share-value', placeholder: '0',
+    'aria-label': `Share of ${x.name} in %`,
+    oninput: () => { byMax = false; update(); },
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } },
+  }));
+  const unitOut = items.map(() => h('span', ' %'));
+  const sumLine = h('span', { class: 'share-sum' });
+  const maxNote = h('p', { class: 'muted small by-max-note' });
+  const saveButton = h('button', { class: 'primary', type: 'button', onclick: () => save() }, 'Save');
+  const maxButton = cat ? h('button', {
+    type: 'button', 'aria-pressed': 'false', title: 'No weights of their own: each submission counts by its max points',
+    onclick: () => { fill(entry === 'pct' ? sharesOf(items.map((x) => num(x.maxPoints) ?? 0)) : items.map((x) => num(x.maxPoints) ?? 0)); byMax = true; update(); },
+  }, 'By max points') : null;
+  const values = () => inputs.map((el) => Math.max(0, num(el.value) ?? 0));
+  const sum = () => values().reduce((a, b) => a + b, 0);
+  // What would be saved, as percentages.
+  const shares = () => (entry === 'pct' ? values() : sharesOf(values()));
+  const ok = () => (entry === 'pct' ? Math.abs(sum() - 100) <= 0.1 : sum() > 0);
+  function update() {
+    const t = sum();
+    if (entry === 'pct') {
+      const diff = round2(100 - t);
+      sumLine.replaceChildren(`Total ${fmt(t, 2)} %`,
+        h('span', { class: ok() ? 'ok' : 'off' }, ok() ? '  ✓' : diff > 0 ? `  — ${fmt(diff, 2)} % left` : `  — ${fmt(-diff, 2)} % too much`));
+    } else {
+      sumLine.replaceChildren(`Total weight ${fmt(t, 2)}`, h('span', { class: ok() ? 'ok' : 'off' }, ok() ? '  ✓' : '  — enter at least one weight'));
+    }
+    const sh = shares();
+    pctOut.forEach((el, i) => { el.textContent = entry === 'weights' ? `= ${fmt(sh[i], 1)} %` : ''; });
+    unitOut.forEach((el) => { el.textContent = entry === 'pct' ? ' %' : ''; });
+    inputs.forEach((el, i) => el.setAttribute('aria-label', `${entry === 'pct' ? 'Share' : 'Weight'} of ${items[i].name}${entry === 'pct' ? ' in %' : ''}`));
+    if (maxButton) {
+      maxButton.classList.toggle('active', byMax);
+      maxButton.setAttribute('aria-pressed', String(byMax));
+      maxNote.textContent = byMax ? 'By max points: each submission counts with its max points — a 10-point quiz twice a 5-point one. Saved as no weights of their own.' : '';
+    }
+    modeButtons.forEach(([k, el]) => { el.classList.toggle('active', k === entry); el.setAttribute('aria-pressed', String(k === entry)); });
+    saveButton.disabled = !ok();
+  }
+  const fill = (vals) => { vals.forEach((v, i) => { inputs[i].value = v; }); };
+  // Switching keeps what is typed: weights become their shares, shares are weights already.
+  const setEntry = (k) => {
+    if (k === entry) return;
+    if (k === 'pct') fill(sharesOf(values()));
+    entry = k;
+    update();
+  };
+  const modeButtons = [['pct', 'Percent'], ['weights', 'Weights']].map(([k, label]) => [k, h('button', {
+    type: 'button', class: 'mini', onclick: () => setEntry(k),
+    title: k === 'pct' ? 'Type the shares in %, adding up to 100' : 'Type any weights (e.g. 2, 1, 1) — they are turned into percentages',
+  }, label)]);
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    document.body.classList.remove('sheet-open');
+    root.replaceChildren();
+  };
+  const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+  async function save() {
+    if (!ok()) return;
+    const v = shares();
+    if (cat) {
+      await db.write(items.map((x, i) => {
+        const { id, ...data } = x;
+        return { tbl: 'submissions', id, data: { ...data, weight: byMax ? null : v[i] } };
+      }));
+    } else {
+      await db.write(items.map((x, i) => {
+        const { id, ...data } = x;
+        return x.kind === 'participation'
+          ? { tbl: 'categories', id: partId(course.id), data: { ...data, courseId: course.id, kind: 'participation', name: 'Participation', position: 0, weight: v[i] } }
+          : { tbl: 'categories', id, data: { ...data, weight: v[i] } };
+      }));
+    }
+    close();
+    toast(cat ? `Shares within ${cat.name} saved.` : 'Shares of the final grade saved.');
+  }
+
+  document.body.classList.add('sheet-open');
+  document.addEventListener('keydown', onKey, true);
+  const adjusts = cat ? [] : categories(course).filter((c) => adjustOf(c));
+  root.replaceChildren(
+    h('div', { class: 'backdrop', onclick: close }),
+    h('div', { class: 'sheet shares-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': cat ? `Shares within ${cat.name}` : 'Shares of the final grade' },
+      h('div', { class: 'sheet-head' },
+        h('strong', { class: 'grow' }, cat ? `Shares within ${cat.name}` : 'Shares of the final grade'),
+        h('button', { class: 'icon close', onclick: close, 'aria-label': 'Close' }, '✕')),
+      h('p', { class: 'muted small' }, cat
+        ? 'How much each submission counts towards the category: type them all in %, adding up to 100 — or as weights (2, 1, 1 …), turned into percentages. 0 leaves a submission out.'
+        : 'How much each category counts towards the final grade: type them all in %, adding up to 100 — or as weights (2, 1, 1 …), turned into percentages. 0 leaves a category out.'),
+      h('div', { class: 'row-buttons tight entry-mode' }, h('span', { class: 'muted small' }, 'Enter as'), modeButtons.map(([, el]) => el)),
+      h('table', { class: 'shares-table' }, h('tbody', items.map((x, i) => h('tr',
+        h('td', x.name, cat ? h('span', { class: 'muted small' }, ` · max ${fmt(num(x.maxPoints), 2)}`) : null),
+        h('td', { class: 'num' }, inputs[i], unitOut[i]),
+        h('td', { class: 'num' }, pctOut[i]))))),
+      maxNote,
+      adjusts.length ? h('p', { class: 'muted small' }, `${adjusts.map((c) => c.name).join(', ')}: ±1 adjustment, no share.`) : null,
+      h('div', { class: 'share-foot' }, sumLine),
+      h('div', { class: 'row-buttons' },
+        h('button', { type: 'button', onclick: () => { byMax = false; fill(entry === 'pct' ? sharesOf(items.map(() => 1)) : items.map(() => 1)); update(); } }, 'Equal'),
+        maxButton,
+        h('span', { class: 'grow' }),
+        h('button', { type: 'button', onclick: close }, 'Cancel'),
+        saveButton)));
+  fill(sharesOf(items.map(weightOf)));
+  update();
+  requestAnimationFrame(() => { inputs[0].focus(); inputs[0].select(); });
 }
 
 // show: a filter on the students shown (the name search); the export is
 // always of the whole class.
 export function gradesTable(course, { show = null } = {}) {
-  const { cats, subs, rows, days } = computeGrades(course);
+  const { cats, subs, rows, days, byGrades } = computeGrades(course);
   const sorted = [...rows].sort((a, b) => m.byName(a.student, b.student));
   const shown = show ? sorted.filter((r) => show(r.student)) : sorted;
-  const columns = 3 + cats.reduce((a, c) => a + 1 + (c.kind === 'participation' ? 0 : subs.get(c.id).length), 0);
-  const weights = cats.map((c) => num(c.weight) ?? 0);
+  const anyAdjust = cats.some((c) => adjustOf(c));
+  const folded = foldedCats();
+  const foldable = cats.filter((c) => c.kind !== 'participation' && subs.get(c.id).length);
+  // The submissions shown: none for participation or a folded category.
+  const shownSubs = (c) => (c.kind === 'participation' || folded.has(c.id) ? [] : subs.get(c.id));
+  const columns = 3 + (anyAdjust ? 1 : 0) + cats.reduce((a, c) => a + 1 + shownSubs(c).length, 0);
+  const weights = cats.map(catWeight);
   const wsum = weights.reduce((a, b) => a + b, 0);
   const mode = showMode();
   const overrides = columnModes();
   const partKey = `c-${partId(course.id)}`;
   const modesOf = (key) => (key === partKey ? PART_MODES : SHOW_MODES);
   const modeOf = (key) => (modesOf(key).some(([k]) => k === overrides[key]) ? overrides[key] : mode);
-  const countsIn = (key) => modeOf(key) === 'counts';
+  const countsIn = (key) => modeOf(key) === 'counts' || modeOf(key) === 'countsScore';
+  const scoreToo = (key) => modeOf(key) === 'countsScore';
   const ptsIn = (key) => modeOf(key) === 'points' || modeOf(key) === 'both';
   const pctIn = (key) => modeOf(key) === 'pct' || modeOf(key) === 'both';
   const sym = m.symbols();
-  const anyPts = cats.some((c) => ptsIn(`c-${c.id}`) || (c.kind !== 'participation' && subs.get(c.id).some((s) => ptsIn(`s-${s.id}`))));
+  const anyPts = cats.some((c) => ptsIn(`c-${c.id}`) || shownSubs(c).some((s) => ptsIn(`s-${s.id}`)));
   // The column's display, clicked through % → pts → pts + %. Back at the
   // default of "Show", the column simply follows it again.
   const modeChip = (key) => {
@@ -948,61 +1253,17 @@ export function gradesTable(course, { show = null } = {}) {
       },
     }, CHIP[cur]);
   };
-  // A share, clickable to type a new one. set(pct) → a promise, or a message.
-  const shareField = (key, pct, label, set, { allowEmpty = false } = {}) => {
-    const fk = `share-${key}`;
-    if (editingShare !== key) {
-      return h('button', {
-        type: 'button', class: 'share', title: `${label}: click to change the share`,
-        onclick: (e) => {
-          e.stopPropagation();
-          editingShare = key;
-          hooks.render();
-          requestAnimationFrame(() => { const el = document.querySelector(`[data-focus-key="${fk}"]`); el?.focus(); el?.select(); });
-        },
-      }, pct == null ? '– %' : `${fmt(pct, 0)} %`);
-    }
-    let done = false;
-    const finish = (e, commit) => {
-      if (done) return;
-      done = true;
-      editingShare = null;
-      const raw = e.target.value.trim();
-      if (commit && raw === '' && allowEmpty) { set(null); return; }
-      const v = num(raw);
-      if (commit && v != null && v >= 0 && v <= 100 && (pct == null || Math.abs(v - pct) >= 0.05)) {
-        const msg = set(v);
-        if (typeof msg === 'string') toast(msg);
-      }
-      hooks.render();
-    };
-    return h('span', { class: 'share-edit' }, h('input', {
-      type: 'number', min: 0, max: 100, step: 'any', value: pct == null ? '' : fmt(pct, 1), class: 'share-input',
-      'aria-label': `Share of ${label} in %`, dataset: { focusKey: fk },
-      placeholder: allowEmpty ? 'auto' : '',
-      title: allowEmpty ? 'Share in %; empty: by max points' : 'Share in %',
-      onclick: (e) => e.stopPropagation(),
-      onkeydown: (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); finish(e, true); }
-        else if (e.key === 'Escape') { e.preventDefault(); finish(e, false); }
-      },
-      onblur: (e) => finish(e, true),
-    }), ' %');
-  };
-  const catShare = (c, i) => shareField(`c-${c.id}`, wsum ? (100 * weights[i]) / wsum : null, c.name, (pct) => {
-    const w = weightForShare(pct, wsum - weights[i], weights[i]);
-    if (w == null) return 'Only one category can have 100 % — set the others to 0 % first.';
-    return setWeight(course, c, w);
-  });
+  // A share in the head: clicked, all shares of that level open together.
+  const shareButton = (pct, label, categoryId) => h('button', {
+    type: 'button', class: 'share', title: `${label}: click to change the shares`,
+    onclick: (e) => { e.stopPropagation(); openSharesDialog(course, categoryId); },
+  }, pct == null ? '– %' : `${fmt(pct, 0)} %`);
+  const catShare = (c, i) => (adjustOf(c)
+    ? h('span', { class: 'share', title: `${c.name}: not in the average — one grade better from ${fmt(adjustOf(c).up, 2)} %, one worse below ${fmt(adjustOf(c).down, 2)} %` }, '±1')
+    : shareButton(wsum ? (100 * weights[i]) / wsum : null, c.name, null));
   const subShare = (c, s) => {
-    const list = subs.get(c.id);
-    const total = list.reduce((a, x) => a + subWeight(x), 0);
-    return shareField(`s-${s.id}`, total ? (100 * subWeight(s)) / total : null, s.name, (pct) => {
-      if (pct == null) return setSubWeight(s, null);
-      const w = weightForShare(pct, total - subWeight(s), subWeight(s));
-      if (w == null) return 'Only one submission can have 100 % — set the others to 0 % first.';
-      return setSubWeight(s, w);
-    }, { allowEmpty: true });
+    const total = subs.get(c.id).reduce((a, x) => a + subWeight(x), 0);
+    return shareButton(total ? (100 * subWeight(s)) / total : null, s.name, c.id);
   };
   // pts: {got, max} or null; pct: number or null
   const countsCell = (n, cls = '') => h('td', { class: `num counts ${cls}` }, n == null ? '–' : [
@@ -1020,57 +1281,160 @@ export function gradesTable(course, { show = null } = {}) {
       showPct && pct != null ? h('span', { class: 'muted small pct' }, ` ${fmt(pct, 0)} %`) : null);
   };
 
+  // A category's total: as chosen (%, points, counts) — participation by
+  // thresholds as its net count and grade; with grades averaged, each weighted
+  // category also shows its grade; an adjustment its ±1.
+  const shiftLabel = (v) => (v < 0 ? '▲ better' : v > 0 ? '▼ worse' : '±0');
+  const catCell = (c, r) => {
+    const key = `c-${c.id}`;
+    if (countsIn(key)) {
+      const td = countsCell(r.marks, 'cat-total');
+      if (scoreToo(key)) {
+        td.append(byGrades
+          ? h('span', { class: 'score' }, r.net == null ? '–' : [`${r.net > 0 ? '+' : r.net < 0 ? '−' : ''}${Math.abs(r.net)}`, h('span', { class: `small grade-of grade-${r.perCatGrade[c.id]}` }, ` → ${r.perCatGrade[c.id]}`)])
+          : h('span', { class: 'score' }, r.perCat[c.id] == null ? '–' : `${fmt(r.perCat[c.id], 0)} %`));
+      }
+      return td;
+    }
+    if (c.kind === 'participation' && byGrades) {
+      return h('td', { class: 'num cat-total', title: `${sym.plus} + ${sym.star} − ${sym.minus} over the course, and the grade it gives` },
+        r.net == null ? '–' : [h('span', `${r.net > 0 ? '+' : r.net < 0 ? '−' : ''}${Math.abs(r.net)}`), h('span', { class: `small grade-of grade-${r.perCatGrade[c.id]}` }, ` → ${r.perCatGrade[c.id]}`)]);
+    }
+    const td = cell(key, r.perCatPts[c.id], r.perCat[c.id], 'cat-total');
+    if (adjustOf(c) && r.shifts[c.id] != null) td.append(h('span', { class: `small shift shift-${r.shifts[c.id]}` }, ` ${shiftLabel(r.shifts[c.id])}`));
+    else if (byGrades && !adjustOf(c) && r.perCatGrade[c.id] != null) td.append(h('span', { class: `small grade-of grade-${r.perCatGrade[c.id]}` }, ` → ${r.perCatGrade[c.id]}`));
+    return td;
+  };
+
   const exportCsv = () => {
     const head = ['Surname', 'First name'];
     for (const c of cats) {
       if (c.kind !== 'participation') {
-        for (const s of subs.get(c.id)) {
+        for (const s of shownSubs(c)) {
           if (ptsIn(`s-${s.id}`)) head.push(`${c.name}: ${s.name} points (max ${fmt(num(s.maxPoints), 2)})`);
           if (pctIn(`s-${s.id}`)) head.push(`${c.name}: ${s.name} %`);
         }
       }
       if (countsIn(`c-${c.id}`)) head.push(`${c.name} Plus`, `${c.name} Star`, `${c.name} Minus`, `${c.name} absent (of ${days} days with records)`);
+      if (scoreToo(`c-${c.id}`) && !byGrades) head.push(`${c.name} %`);
+      if (c.kind === 'participation' && byGrades) { head.push(`${c.name} net`, `${c.name} grade`); continue; }
       if (ptsIn(`c-${c.id}`)) head.push(...(c.kind === 'participation' ? [`${c.name} positive`, `${c.name} marks`] : [`${c.name} points`, `${c.name} max points`]));
       if (pctIn(`c-${c.id}`)) head.push(`${c.name} %`);
+      if (adjustOf(c)) head.push(`${c.name} adjustment`);
+      else if (byGrades) head.push(`${c.name} grade`);
     }
-    head.push('Final %', 'Grade');
+    head.push(byGrades ? 'Average grade' : 'Final %');
+    if (anyAdjust) head.push('Grade before adjustment');
+    const anyFail = cats.some(failsAll);
+    if (anyFail) head.push('5 because of');
+    head.push('Grade');
     const out = [head];
     for (const r of sorted) {
       const line = [r.student.lastName, r.student.firstName];
       for (const c of cats) {
         if (c.kind !== 'participation') {
-          for (const s of subs.get(c.id)) {
+          for (const s of shownSubs(c)) {
             const flag = r.absent.has(s.id) ? 'absent' : r.missing.has(s.id) ? 'missing' : null;
             if (ptsIn(`s-${s.id}`)) line.push(flag ?? (r.perSubPts[s.id] == null ? '' : r.perSubPts[s.id]));
             if (pctIn(`s-${s.id}`)) line.push(flag ?? (r.perSub[s.id] == null ? '' : r.perSub[s.id].toFixed(1)));
           }
         }
         if (countsIn(`c-${c.id}`)) { const n = r.marks; line.push(n.plus, n.star, n.minus, n.absent); }
+        if (scoreToo(`c-${c.id}`) && !byGrades) line.push(r.perCat[c.id] == null ? '' : r.perCat[c.id].toFixed(1));
+        if (c.kind === 'participation' && byGrades) { line.push(r.net ?? '', r.perCatGrade[c.id] ?? ''); continue; }
         if (ptsIn(`c-${c.id}`)) { const t = r.perCatPts[c.id]; line.push(t ? t.got : '', t ? t.max : ''); }
         if (pctIn(`c-${c.id}`)) line.push(r.perCat[c.id] == null ? '' : r.perCat[c.id].toFixed(1));
+        if (adjustOf(c)) line.push(r.shifts[c.id] == null ? '' : r.shifts[c.id] < 0 ? 'better' : r.shifts[c.id] > 0 ? 'worse' : '0');
+        else if (byGrades) line.push(r.perCatGrade[c.id] ?? '');
       }
-      line.push(r.final == null ? '' : r.final.toFixed(1), r.grade ?? '');
+      line.push(byGrades ? (r.avgGrade == null ? '' : r.avgGrade.toFixed(2)) : (r.final == null ? '' : r.final.toFixed(1)));
+      if (anyAdjust) line.push(r.base ?? '');
+      if (anyFail) line.push(cats.filter((c) => r.failedIn.includes(c.id)).map((c) => c.name).join(', '));
+      line.push(r.grade ?? '');
       out.push(line);
     }
     const cls = db.get('classes', course.classId);
     m.download(`${`${cls?.name || ''}-${course.name}`.replace(/[^\p{L}\p{N}-]+/gu, '_')}-grades.csv`, m.csv(out));
   };
 
-  const catHead = (c, i) => h('th', { colSpan: (c.kind === 'participation' ? 0 : subs.get(c.id).length) + 1, class: 'cat-head', title: `Weight ${fmt(weights[i], 2)}` },
-    c.name, ' · ', catShare(c, i));
+  const foldButton = (c) => {
+    const n = subs.get(c.id).length;
+    if (c.kind === 'participation' || !n) return null;
+    const isFolded = folded.has(c.id);
+    return h('button', {
+      type: 'button', class: 'fold', 'aria-expanded': String(!isFolded),
+      title: isFolded ? `Show the ${n} ${n === 1 ? 'submission' : 'submissions'} of ${c.name}` : `Fold ${c.name} to its total`,
+      'aria-label': isFolded ? `Unfold ${c.name}` : `Fold ${c.name}`,
+      onclick: (e) => { e.stopPropagation(); const next = foldedCats(); if (isFolded) next.delete(c.id); else next.add(c.id); setFolded(next); },
+    }, isFolded ? `▸ ${n}` : '▾');
+  };
+  // "5 → 5": a 5 in this category makes the final grade a 5 (not for an adjustment).
+  const failToggle = (c) => (adjustOf(c) ? null : h('button', {
+    type: 'button', class: `fail-chip${c.failsAll ? ' on' : ''}`, 'aria-pressed': String(!!c.failsAll),
+    'aria-label': `A 5 in ${c.name} makes the final grade a 5`,
+    title: c.failsAll ? `On: a 5 in ${c.name} makes the final grade a 5 — click to switch off` : `Click so that a 5 in ${c.name} makes the final grade a 5`,
+    onclick: (e) => { e.stopPropagation(); setFailsAll(course, c, !c.failsAll); },
+  }, '5 → 5'));
+  const catHead = (c, i) => h('th', { colSpan: shownSubs(c).length + 1, class: `cat-head${folded.has(c.id) ? ' folded' : ''}`, title: `Weight ${fmt(weights[i], 2)}` },
+    foldButton(c), c.name, ' · ', catShare(c, i), ' ', failToggle(c));
   const subHead = (c, s) => h('th', { class: 'num sub-head', title: `${s.name} — max ${fmt(num(s.maxPoints), 2)}, weight ${fmt(subWeight(s), 2)}${hasOwnWeight(s) ? '' : ' (by max points)'}` },
     h('div', { class: 'sub-name' }, s.name),
     h('div', { class: 'small' }, ptsIn(`s-${s.id}`) ? h('span', { class: 'muted' }, `max ${fmt(num(s.maxPoints), 2)} · `) : null, subShare(c, s)),
     h('div', modeChip(`s-${s.id}`)));
-  const totalHead = (c) => {
-    const pts = ptsIn(`c-${c.id}`);
-    return h('th', { class: 'num cat-total' },
-      countsIn(`c-${c.id}`)
-        ? [h('div', `${sym.plus} ${sym.star} ${sym.minus} A`), h('div', { class: 'muted small', title: 'Days with at least one mark, comment or absence' }, `${days} ${days === 1 ? 'day' : 'days'} recorded`)]
-        : h('div', c.kind === 'participation'
-          ? (pts ? `${sym.plus}${sym.star} / all` : `% (${sym.plus}${sym.star}/all)`)
-          : (pts ? 'Σ' : 'Σ %')),
-      h('div', modeChip(`c-${c.id}`)));
+  // What a category's total column holds, in words — its head, and its name in the export.
+  const totalLabel = (c) => {
+    const key = `c-${c.id}`;
+    const score = c.kind === 'participation' && byGrades ? `${sym.plus}+${sym.star}−${sym.minus} → grade` : `% (${sym.plus}${sym.star}/all)`;
+    if (countsIn(key)) return `${sym.plus} ${sym.star} ${sym.minus} A${scoreToo(key) ? ` · ${score}` : ''}`;
+    if (c.kind === 'participation') return byGrades ? score : ptsIn(key) ? `${sym.plus}${sym.star} / all` : score;
+    return (ptsIn(key) ? 'Σ' : 'Σ %') + (adjustOf(c) ? ' · ±1' : byGrades ? ' → grade' : '');
+  };
+  const totalHead = (c) => h('th', { class: 'num cat-total' },
+    h('div', totalLabel(c)),
+    countsIn(`c-${c.id}`) ? h('div', { class: 'muted small', title: 'Days with at least one mark, comment or absence' }, `${days} ${days === 1 ? 'day' : 'days'} recorded`) : null,
+    h('div', modeChip(`c-${c.id}`)));
+
+  // The table as it is shown — the columns shown (a folded category as its
+  // total), the students shown (the search) — with one value per column: a
+  // cell that shows several numbers (● ★ ✕ A and score, a % and its grade)
+  // becomes several columns. Values rounded as on screen, decimal comma; the
+  // grade a plain number (no "!").
+  const exportShown = () => {
+    const dec = (v, d) => (v == null ? '' : fmt(v, d).replace('.', ','));
+    const flag = (r, sid) => (r.absent.has(sid) ? 'A' : r.missing.has(sid) ? 'M' : null);
+    const shiftWord = (v) => (v == null ? '' : v < 0 ? 'better' : v > 0 ? 'worse' : '0');
+    const cols = [['Surname', (r) => r.student.lastName], ['First name', (r) => r.student.firstName]];
+    for (const c of cats) {
+      for (const sub of shownSubs(c)) {
+        const k = `s-${sub.id}`;
+        if (ptsIn(k)) cols.push([`${c.name}: ${sub.name} points (max ${fmt(num(sub.maxPoints), 2)})`, (r) => flag(r, sub.id) ?? dec(r.perSubPts[sub.id], 2)]);
+        if (pctIn(k)) cols.push([`${c.name}: ${sub.name} %`, (r) => flag(r, sub.id) ?? dec(r.perSub[sub.id], 0)]);
+      }
+      const k = `c-${c.id}`;
+      if (c.kind === 'participation') {
+        if (countsIn(k)) {
+          cols.push([`${c.name} ${sym.plus} plus`, (r) => r.marks.plus], [`${c.name} ${sym.star} star`, (r) => r.marks.star],
+            [`${c.name} ${sym.minus} minus`, (r) => r.marks.minus], [`${c.name} days absent`, (r) => r.marks.absent]);
+        }
+        if (byGrades && (!countsIn(k) || scoreToo(k))) {
+          cols.push([`${c.name} sum (${sym.plus}+${sym.star}−${sym.minus})`, (r) => r.net ?? ''], [`${c.name} grade`, (r) => r.perCatGrade[c.id] ?? '']);
+        } else if (!byGrades && (!countsIn(k) || scoreToo(k))) {
+          if (ptsIn(k) && !countsIn(k)) cols.push([`${c.name} positive`, (r) => r.perCatPts[c.id]?.got ?? ''], [`${c.name} marks`, (r) => r.perCatPts[c.id]?.max ?? '']);
+          if (pctIn(k) || scoreToo(k)) cols.push([`${c.name} %`, (r) => dec(r.perCat[c.id], 0)]);
+        }
+        continue;
+      }
+      if (ptsIn(k)) cols.push([`${c.name} points`, (r) => dec(r.perCatPts[c.id]?.got, 2)], [`${c.name} max points`, (r) => dec(r.perCatPts[c.id]?.max, 2)]);
+      if (pctIn(k)) cols.push([`${c.name} %`, (r) => dec(r.perCat[c.id], 0)]);
+      if (adjustOf(c)) cols.push([`${c.name} adjustment`, (r) => shiftWord(r.shifts[c.id])]);
+      else if (byGrades) cols.push([`${c.name} grade`, (r) => r.perCatGrade[c.id] ?? '']);
+    }
+    cols.push(byGrades ? ['Ø grade', (r) => dec(r.avgGrade, 2)] : ['Final %', (r) => dec(r.final, 1)]);
+    if (anyAdjust) cols.push(['Adj.', (r) => (r.base == null ? '' : shiftWord(Math.sign(r.shift)))]);
+    cols.push(['Grade', (r) => r.grade ?? '']);
+    const out = [cols.map(([head]) => head), ...shown.map((r) => cols.map(([, val]) => val(r)))];
+    const cls = db.get('classes', course.classId);
+    m.download(`${`${cls?.name || ''}-${course.name}`.replace(/[^\p{L}\p{N}-]+/gu, '_')}-grades-table.csv`, m.csv(out));
   };
 
   const modeSelect = h('label', { class: 'size' }, 'Show', h('select', {
@@ -1090,37 +1454,56 @@ export function gradesTable(course, { show = null } = {}) {
   }, `${ownCols} ${ownCols === 1 ? 'column' : 'columns'} set apart — reset`) : null;
 
   return [
-    h('div', { class: 'toolbar' }, modeSelect, resetCols),
+    h('div', { class: 'toolbar' }, modeSelect, resetCols,
+      foldable.length ? h('span', { class: 'row-buttons tight' },
+        foldable.some((c) => !folded.has(c.id)) ? h('button', { class: 'mini ghost', title: 'Every category only as its total', onclick: () => setFolded(new Set([...folded, ...foldable.map((c) => c.id)])) }, 'Fold all') : null,
+        foldable.some((c) => folded.has(c.id)) ? h('button', { class: 'mini ghost', title: 'Every submission as a column again', onclick: () => setFolded(new Set()) }, 'Unfold all') : null) : null),
+    thresholdControls(course, { compact: true }),
     h('div', { class: 'table-wrap' }, h('table', { class: 'summary grades-table' },
       h('thead',
         h('tr',
           h('th', { rowSpan: 2 }, 'Student'),
           cats.map(catHead),
-          h('th', { rowSpan: 2, class: 'num final' }, 'Final %'),
+          h('th', { rowSpan: 2, class: 'num final', title: byGrades ? 'Weighted average of the categories’ grades' : null }, byGrades ? 'Ø grade' : 'Final %'),
+          anyAdjust ? h('th', { rowSpan: 2, class: 'num final', title: 'The ±1 adjustments together' }, 'Adj.') : null,
           h('th', { rowSpan: 2, class: 'num final' }, 'Grade')),
         h('tr',
           cats.map((c) => [
-            ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => subHead(c, s))),
+            ...shownSubs(c).map((s) => subHead(c, s)),
             totalHead(c),
           ]))),
-      h('tbody', !shown.length ? h('tr', h('td', { colSpan: columns, class: 'muted' }, 'No student matches the search.')) : shown.map((r) => h('tr', {},
+      h('tbody', !shown.length ? h('tr', h('td', { colSpan: columns, class: 'muted' }, 'No student matches the search.')) : shown.map((r) => h('tr', { dataset: { sid: r.student.id } },
         h('td', r.student.lastName, ' ', h('span', { class: 'muted' }, r.student.firstName)),
         cats.map((c) => [
-          ...(c.kind === 'participation' ? [] : subs.get(c.id).map((s) => (r.absent.has(s.id)
+          ...(shownSubs(c).map((s) => (r.absent.has(s.id)
             ? h('td', { class: 'num away', title: 'Absent — does not count' }, 'A')
             : r.missing.has(s.id) ? h('td', { class: 'num missing', title: 'Missing: no points in the imported file — does not count' }, 'M')
               : cell(`s-${s.id}`, r.perSubPts[s.id] == null ? null : { got: r.perSubPts[s.id], max: num(s.maxPoints) }, r.perSub[s.id])))),
-          countsIn(`c-${c.id}`) ? countsCell(r.marks, 'cat-total') : cell(`c-${c.id}`, r.perCatPts[c.id], r.perCat[c.id], 'cat-total'),
+          catCell(c, r),
         ]),
-        h('td', { class: 'num final' }, r.final == null ? '–' : h('strong', fmt(r.final, 1))),
-        h('td', { class: `num final grade grade-${r.grade ?? 'none'}` }, r.grade ?? '–')))))),
+        h('td', { class: 'num final' }, byGrades
+          ? (r.avgGrade == null ? '–' : h('strong', r.avgGrade.toFixed(2)))
+          : (r.final == null ? '–' : h('strong', fmt(r.final, 1)))),
+        anyAdjust ? h('td', { class: `num final shift shift-${Math.sign(r.shift)}`, title: r.base == null ? null : `${r.base} before the adjustments` },
+          r.base == null || !r.shift ? '·' : shiftLabel(r.shift) + (Math.abs(r.shift) > 1 ? ` ×${Math.abs(r.shift)}` : '')) : null,
+        h('td', { class: `num final grade grade-${r.grade ?? 'none'}${r.failedIn.length ? ' failed' : ''}`,
+          title: r.failedIn.length
+            ? `A 5 in ${cats.filter((c) => r.failedIn.includes(c.id)).map((c) => c.name).join(' and ')} — a 5 overall${r.adjusted != null && r.adjusted !== 5 ? ` (otherwise ${r.adjusted})` : ''}`
+            : r.base != null && r.base !== r.grade ? `${r.base} before the adjustments` : null },
+        r.grade ?? '–', r.failedIn.length ? h('span', { class: 'small' }, ' !') : null)))))),
     h('p', { class: 'hint' }, 'Percentages over the whole course. A = absent, M = missing (no points in the imported file). A submission without points — absent, missing or not graded — does not count; a category without any result is left out of that student’s final grade.',
+      byGrades ? ` Participation is graded by its thresholds on ${sym.plus} + ${sym.star} − ${sym.minus}; each weighted category’s % gives a grade on the scale (→); Ø grade is their weighted average, x.5 to the worse grade (4.5 → 5).` : '',
+      ' 5 → 5 in a category’s head: a 5 there makes the final grade a 5, whatever the average (highlighted when on).',
+      cats.some(failsAll) ? ` Now on for ${cats.filter(failsAll).map((c) => c.name).join(' and ')}; such a grade is marked !.` : '',
+      anyAdjust ? ' ±1: a category not in the average that makes the grade one better (▲) or one worse (▼), set in the Grades tab.' : '',
+      ' ▾ in a category’s head folds it to its total (▸ shows its submissions again) — remembered on this device; the CSV export leaves folded submissions out too.',
       ' The chip under a column head switches that column between %, points and both — participation also to its counts of marks and days absent.',
       anyPts ? ' Σ: the points of the graded submissions, of their max points — the category % weighs them by the submission weights.' : '',
-      ' Click a share in the head to change it: a category’s share of the final grade, a submission’s share within its category (empty: by max points, so a 50-point exam counts five times a 10-point quiz); 0 % leaves it out. Submissions and the scale: the Grades tab of the course.'),
+      ' Click a share in the head to change the shares of that level together — the categories’ shares of the final grade, or the submissions’ within their category (By max points: a 50-point exam counts five times a 10-point quiz); 0 % leaves one out. Submissions and the scale: the Grades tab of the course.'),
     h('div', { class: 'row-buttons' },
       link(`/course/${course.id}/grades`, 'Categories, weights and points →'),
-      h('button', { onclick: exportCsv }, 'Export grades (CSV)'),
+      h('button', { onclick: exportCsv, title: 'One value per column: points and % apart, the counts of marks apart — of every student' }, 'Export grades (CSV)'),
+      h('button', { onclick: exportShown, title: 'The table as it is shown now — these columns, these students — one value per column' }, 'Export table as shown (CSV)'),
       overviewButton(course)),
   ];
 }

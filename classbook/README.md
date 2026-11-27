@@ -337,7 +337,7 @@ included, replace when it syncs.
 There is no limit on marks per student per day. Each seat shows today's
 count (`+3 −1`), ✎ for a comment, and absent students are greyed out.
 
-**Summary.** Per course, optionally for a date range: `+`, `−`, net, days
+**Summary.** Opens on its **Grades** tab (below); *Totals* and *By date* are a tab away. Per course, optionally for a date range: `+`, `−`, net, days
 absent, comments, last entry — sortable, and a row opens that student's
 history. *By date* shows the grid of days (`A` = absent). Rows are coloured like
 the marking tiles — green above the class average, red below — over the date
@@ -380,6 +380,46 @@ How it adds up, per student:
 | final % | Σ weight · category % / Σ weight, over the categories the student has results in |
 | grade | from the scale |
 
+Two options change this, per course (Grades tab):
+
+* **A category as ±1 adjustment** (e.g. *Lab*): in the category's card,
+  *Counts* → *as ±1 grade adjustment*, with *one better from* … % and *one
+  worse below* … %. It then has no weight and is not in the average; a
+  student's category % at or above the first makes the grade one better
+  (a 3 becomes a 2), below the second one worse (a 3 becomes a 4) — never
+  better than 1 or worse than 5. No result in it: no change.
+* **Participation by thresholds**: in the *Participation* card, *Grade by
+  thresholds on ● + ★ − ✕*, and the lowest net count for 1, 2, 3 and 4 (below:
+  5). Every ● and ★ counts +1, every ✕ −1, over the whole course; a student
+  without any mark at all gets a **5** in participation (once the course has
+  any records — before that nobody is graded on it). A **whole number** is that
+  net count; a **fraction** between 0 and 1 is a share of the course's days
+  with records — days with any mark, comment or absence, of all students, so
+  the bar is the same for everyone: with 20 such days, `0.5` means a net of
+  at least 10, and it rises as the course goes on. Both can be mixed
+  (`0.8 / 0.5 / 3 / 0`); `1` is the count 1, not every day. The thresholds can
+  also be set right on **Summary → Grades**, above the table. With this on, **the final
+  is an average of grades**: every weighted category's % gives a grade on the
+  scale, participation its threshold grade, and Σ weight · grade / Σ weight
+  — x.5 rounded to the worse grade (2.5 → 3, 4.5 → 5) — is the grade, before
+  the ±1 adjustments.
+* **A 5 here means a 5 overall** (*5 → 5* in the Grades tab's category table, or the *5 → 5* toggle in a
+  category's head in Summary → Grades,
+  for any category in the average, participation included): a student with a
+  5 in that category gets a 5 as final grade, whatever the average — a ±1
+  adjustment cannot lift it. In the summary such a grade is marked `5 !`, its
+  tooltip names the category, and the CSV has a *5 because of* column.
+
+| example | Tests (weight 1) | Participation (weight 1) | Ø | Lab (better from 75 %, worse below 50 %) | grade |
+|---|---|---|---|---|---|
+| | 70 % → 3 | net 6 → 2 | 2.5 → 3 | 80 % ▲ | **2** |
+| | 70 % → 3 | net 3 → 3 | 3 | 40 % ▼ | **4** |
+
+The summary's grades table — where the switch and the thresholds are at hand
+above it as well — then shows each category's grade (→), the
+participation net count, *Ø grade* instead of *Final %*, and an *Adj.* column
+(▲ better, ▼ worse); the CSV export has the same columns.
+
 **Importing points from a CSV file** (e.g. a Moodle grade export): choose the
 file, check the surname and first-name columns (recognised automatically:
 *Nachname*, *Vorname*, *Surname*, *First name*, …), pick the **points column**
@@ -414,16 +454,47 @@ result and the category's, then the final % and the grade — and *Export grades
 per category Σ points / Σ max points, for participation positive marks / all
 marks) and **both** for all columns. The small chip under each column head
 (`%` / `pts` / `pts + %`) switches that one column on its own — the
-participation column has a fourth view, `● ★ ✕ A`: each student's number of
+participation column has two views more: `● ★ ✕ A`, each student's number of
 ●, ★ and ✕ marks and days absent, with the number of days anything was
-recorded in its head; changing *Show*
+recorded in its head — and `● ★ ✕ A + score`, the same counts with the
+participation result next to them (its %, or with thresholds the net count and
+its grade); changing *Show*
 (or *reset* next to it) brings every column back in line. Both are remembered
 per device, and the CSV export follows what is shown.
-The **shares** in the table head — a category's share of the final grade, a
-submission's share within its category — can be clicked and a new percentage
-typed (Enter or click away to keep, Escape to cancel). That item's weight is
-set so it gets exactly this share; the other weights stay. A submission's
-share left empty goes back to *by max points*; 0 % leaves it out.
+When the table is wider than the window, the student names stay in view
+while it scrolls sideways, and the row under the mouse is shaded.
+**Folding:** ▾ in a category's head (e.g. *Quiz*) folds it to its total — its
+submissions' columns disappear, the category's result stays; ▸ with the number
+of submissions unfolds it again. *Fold all* / *Unfold all* above the table do
+every category at once. Remembered per device; the CSV export leaves the
+folded submissions out as well.
+**Export table as shown (CSV)** writes the table as it is on screen — the
+columns shown (a folded category as its total), only the students the search
+shows — with **one value per column**: where a cell shows several numbers they
+become several columns. Participation in the counts view gives *● plus*,
+*★ star*, *✕ minus*, *days absent*, and with thresholds its *sum (●+★−✕)* and
+*grade*; a category (*Quiz*, *Exam*) its *%* (or points) and, with grades
+averaged, its *grade*; a ±1 category *better* / *worse*; then *Ø grade* (or
+*Final %*), *Adj.* and the *Grade* — a plain number, without the `!`. Values
+are rounded as on screen, decimals with a comma; the two header rows become
+one (`Quiz: Quiz 1 %`, `Quiz grade`), so it opens in Excel without merged cells.
+*Export grades (CSV)* is the full one: every student, unrounded.
+The **shares** — a category's share of the final grade, a submission's share
+within its category — are changed **all of one level together**: click any
+share in the table head (or in the *Share* column of the Grades tab) and a
+panel lists every category (or every submission of that category) with its
+percentage. Type the ones you want — nothing else moves meanwhile; the total
+shows what is left or too much, and *Save* works once it is 100 %. Or switch
+*Enter as* to **Weights** and type any numbers — `2 / 1 / 1` — each row shows
+the percentage it gives (= 50 %, = 25 %, …) and they are saved as those
+percentages; switching back shows them in %. *Equal* spreads them evenly;
+within a category *By max points* goes back to no weights of their own (a
+20-point quiz counts twice a 10-point one) — the button stays highlighted, with
+a line saying so, while that is the choice (also when the shares happen not to
+move, as with equal max points). 0 leaves one out.
+After saving, each weight is its percentage. Categories counted as ±1
+adjustment have no share and are not listed. The weight fields of the Grades
+tab still change one weight at a time.
 
 ## Planning
 
